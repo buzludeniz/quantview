@@ -89,10 +89,14 @@ def export_html(
     if compress:
         html_bytes = html_str.encode("utf-8")
         compressed = gzip.compress(html_bytes)
-        # Write as .html.gz with a small decompressor script
+        # Write a page with a small decompressor script. A browser never runs the
+        # scripts of a page added through innerHTML, and it is a script that draws
+        # the chart, so each one is swapped for a fresh copy, which does run. They
+        # go in order, waiting for plotly.js to load before the chart is drawn. The
+        # div has full height so that a chart without a set height fills the window.
         wrapper = f"""<!DOCTYPE html>
 <html><head><meta charset="utf-8"><title>QuantView Chart</title></head>
-<body><div id="chart"></div>
+<body><div id="chart" style="height:100%"></div>
 <script>
 const compressed = "{base64.b64encode(compressed).decode()}";
 const binary = atob(compressed);
@@ -100,11 +104,17 @@ const bytes = new Uint8Array(binary.length);
 for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
 const decompressed = new DecompressionStream("gzip");
 const blob = new Blob([bytes], {{type: "application/gzip"}});
-blob.stream().pipeThrough(decompressed).pipeTo(new WritableStream({{
-    write(chunk) {{
-        document.getElementById("chart").innerHTML += new TextDecoder().decode(chunk);
+new Response(blob.stream().pipeThrough(decompressed)).text().then(async (html) => {{
+    const chart = document.getElementById("chart");
+    chart.innerHTML = html;
+    for (const inert of chart.querySelectorAll("script")) {{
+        const script = document.createElement("script");
+        for (const {{name, value}} of inert.attributes) script.setAttribute(name, value);
+        script.text = inert.text;
+        inert.replaceWith(script);
+        if (script.src) await new Promise((done) => {{ script.onload = script.onerror = done; }});
     }}
-}}));
+}});
 </script></body></html>"""
         path.write_text(wrapper)
     else:

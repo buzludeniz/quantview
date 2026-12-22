@@ -11,6 +11,8 @@ import base64
 import gzip
 import json
 import re
+import shutil
+import subprocess
 from pathlib import Path
 
 import numpy as np
@@ -27,6 +29,32 @@ def fig() -> go.Figure:
         data=[go.Scatter(x=[1, 2, 3, 4], y=[10, 20, 30, 40], name="series")],
         layout=go.Layout(title="Test Figure", width=640, height=480),
     )
+
+
+# As much of a browser as the compressed page needs. Scripts that arrive through
+# innerHTML do not run. A script element put into the page does, and one with an
+# address runs once it has loaded. The scripts that ran are printed in order.
+FAKE_BROWSER = r"""
+const ran = [];
+const chart = {
+    set innerHTML(page) {
+        this.scripts = [...page.matchAll(/<script(.*?)>(.*?)<\/script>/gs)].map(([, tag, text]) => ({
+            attributes: [...tag.matchAll(/(\S+)="(.*?)"/g)].map(([, name, value]) => ({ name, value })),
+            text,
+            replaceWith(script) {
+                if (script.src) setTimeout(() => { ran.push(script.src); script.onload(); });
+                else ran.push(script.text);
+            },
+        }));
+    },
+    querySelectorAll() { return this.scripts; },
+};
+globalThis.document = {
+    getElementById: () => chart,
+    createElement: () => ({ setAttribute(name, value) { this[name] = value; } }),
+};
+process.once("beforeExit", () => console.log(JSON.stringify(ran)));
+"""
 
 
 class TestExportHtml:
@@ -59,6 +87,23 @@ class TestExportHtml:
         payload = re.search(r'const compressed = "([A-Za-z0-9+/=]+)"', body)
         assert payload, "no embedded payload found in the compressed output"
         assert b"Test Figure" in gzip.decompress(base64.b64decode(payload.group(1)))
+
+    @pytest.mark.skipif(shutil.which("node") is None, reason="needs Node.js")
+    def test_compressed_page_runs_its_scripts_in_order(self, fig, tmp_path: Path):
+        """The last script draws the chart, and plotly.js has to be there by then."""
+        out = tmp_path / "chart.html"
+        ex.export_html(fig, out, compress=True)
+
+        (script,) = re.findall(r"<script>(.*)</script>", out.read_text(encoding="utf-8"), re.DOTALL)
+        result = subprocess.run(
+            ["node", "-"], input=FAKE_BROWSER + script, capture_output=True, text=True, check=True
+        )
+        ran = json.loads(result.stdout)
+        assert len(ran) == 3, ran
+        assert "PlotlyConfig" in ran[0]
+        assert ran[1].startswith("https://cdn.plot.ly/")
+        assert "Plotly.newPlot(" in ran[2]
+        assert "Test Figure" in ran[2]
 
     def test_compress_is_smaller_than_plain(self, fig, tmp_path: Path):
         plain = tmp_path / "plain.html"

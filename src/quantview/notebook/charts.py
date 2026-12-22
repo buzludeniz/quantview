@@ -498,7 +498,7 @@ def vol_surface_3d(
 
     # Smooth surface mesh
     X, Y = np.meshgrid(strike_grid, np.linspace(max(0.01, T - 0.5), T + 0.5, 30))
-    Z = np.tile(vol_grid, (30, 1)).T
+    Z = np.tile(vol_grid, (30, 1))
 
     fig.add_trace(
         go.Surface(
@@ -526,7 +526,7 @@ def vol_surface_3d(
     # SVI wireframe
     if svi_vols is not None:
         X_svi, Y_svi = np.meshgrid(strike_grid, np.linspace(max(0.01, T - 0.5), T + 0.5, 30))
-        Z_svi = np.tile(svi_vols, (30, 1)).T
+        Z_svi = np.tile(svi_vols, (30, 1))
 
         fig.add_trace(
             go.Surface(
