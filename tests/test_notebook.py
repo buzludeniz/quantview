@@ -540,6 +540,46 @@ def test_vol_surface_3d():
 
 
 @pytest.mark.skipif(not HAS_BLACK_SCHOLES, reason="black_scholes not available")
+def test_vol_surface_3d_draws_the_smile_along_strike():
+    """Both surfaces repeat one smile, laid along the strike axis, at every expiry.
+
+    A browser cannot draw a surface whose three grids differ in shape. The slice
+    is skewed, so a smile laid along expiry would show up as wrong heights. The
+    expected heights are Gatheral's SVI formula written out, and the quotes are
+    taken from it, so the fitted surface has to give them back as well.
+    """
+    forward, T = 100.0, 0.25
+    a, b, rho, sigma = 0.002, 0.04, -0.7, 0.3
+
+    def smile(strike):
+        k = np.log(strike / forward)
+        return np.sqrt((a + b * (rho * k + np.sqrt(k**2 + sigma**2))) / T)
+
+    strikes = np.arange(80.0, 121.0, 5.0)
+    surface = VolSurface(
+        spot=forward,
+        strikes=tuple(strikes),
+        implied_vols=tuple(smile(strikes)),
+        time_to_maturity=T,
+        risk_free_rate=0.0,
+        dividend_yield=0.0,
+    )
+
+    fig = vol_surface_3d(surface, surface.fit())
+
+    grids = {trace.name: trace for trace in fig.data if isinstance(trace, go.Surface)}
+    assert set(grids) == {"Interpolated Surface", "SVI Fit"}
+    for name, grid in grids.items():
+        assert grid.x.shape == grid.y.shape == grid.z.shape, name
+        # Each row is an expiry and each column a strike.
+        assert np.all(np.diff(grid.y, axis=0) > 0), name
+        assert np.all(np.diff(grid.x, axis=1) > 0), name
+        assert np.all(np.diff(grid.z, axis=0) == 0), name
+        assert np.all(np.diff(grid.z, axis=1) < 0), name
+        np.testing.assert_allclose(grid.z, smile(grid.x), atol=1e-4, err_msg=name)
+
+
+@pytest.mark.skipif(not HAS_BLACK_SCHOLES, reason="black_scholes not available")
 def test_vol_surface_2d():
     """Test 2D vol smile chart."""
     strikes = np.array([90, 95, 100, 105, 110])
