@@ -393,6 +393,17 @@ class TestYahooFetch:
         assert len(df) == 2
 
     @patch("quantview.data.connectors.yahoo.yf.Ticker")
+    def test_includes_the_end_date(self, mock_ticker):
+        """yfinance stops before its ``end``, so it has to be asked for one day more."""
+        mock_ticker.return_value.history.return_value = YAHOO_HISTORY
+
+        with YahooConnector(cache_ttl=0) as conn:
+            conn.fetch(["AAPL"], "2024-01-31", "2024-01-31")
+
+        asked = mock_ticker.return_value.history.call_args.kwargs
+        assert (asked["start"], asked["end"]) == ("2024-01-31", "2024-02-01")
+
+    @patch("quantview.data.connectors.yahoo.yf.Ticker")
     def test_concatenates_multiple_symbols(self, mock_ticker):
         mock_ticker.return_value.history.return_value = YAHOO_HISTORY
 

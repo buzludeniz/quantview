@@ -1,7 +1,9 @@
 """Tests for QuantView data ingestion pipeline."""
 
 import contextlib
+from datetime import datetime, timedelta
 from unittest.mock import MagicMock, patch
+from zoneinfo import ZoneInfo
 
 import duckdb
 import pandas as pd
@@ -89,6 +91,86 @@ def sample_cboe_data():
             "snapshot_ts": [now, now, now, now],
         }
     )
+
+
+NEW_YORK = ZoneInfo("America/New_York")
+
+
+def _bars(index_name: str, rows: list[tuple]) -> pd.DataFrame:
+    """Lay rows out as yfinance does: New York times in the index, one column per field."""
+    columns = ["Open", "High", "Low", "Close", "Adj Close", "Volume", "Dividends", "Stock Splits"]
+    index = pd.DatetimeIndex([row[0] for row in rows], name=index_name).tz_localize(NEW_YORK)
+    return pd.DataFrame([row[1:] for row in rows], columns=columns, index=index)
+
+
+class FakeTicker:
+    """yfinance.Ticker with made-up bars and the three habits the price jobs depend on.
+
+    ``end`` is exclusive, 'Adj Close' is left out unless ``auto_adjust=False`` is passed,
+    and 'Stock Splits' is 0.0, not 1.0, on a day without a split.
+    """
+
+    # A normal day, a 4-for-1 split, a dividend, and the official bar of the day below.
+    daily = _bars(
+        "Date",
+        [
+            ("2024-03-04", 100.0, 102.0, 99.0, 101.0, 100.5, 4100, 0.0, 0.0),
+            ("2024-03-05", 101.0, 103.0, 100.0, 102.0, 101.5, 4200, 0.0, 4.0),
+            ("2024-03-06", 102.0, 104.0, 101.0, 103.0, 103.0, 4300, 0.25, 0.0),
+            ("2024-03-07", 103.0, 106.25, 100.75, 102.0, 102.0, 5000, 0.0, 0.0),
+        ],
+    )
+    five_minute = _bars(
+        "Datetime",
+        [
+            ("2024-03-07 09:30", 103.0, 104.5, 102.5, 104.0, 104.0, 1000, 0.0, 0.0),
+            ("2024-03-07 09:35", 104.0, 106.0, 103.5, 105.0, 105.0, 700, 0.0, 0.0),
+            ("2024-03-07 09:40", 105.0, 105.5, 101.0, 101.5, 101.5, 900, 0.0, 0.0),
+            ("2024-03-07 09:45", 101.5, 102.0, 101.25, 101.75, 101.75, 400, 0.0, 0.0),
+        ],
+    )
+
+    def __init__(self, symbol):
+        self.symbol = symbol
+
+    def history(
+        self, period=None, interval="1d", start=None, end=None, auto_adjust=True, actions=True
+    ):
+        bars = self.five_minute if interval == "5m" else self.daily
+        if start is not None:
+            bars = bars[bars.index >= pd.Timestamp(start, tz=NEW_YORK)]
+        if end is not None:
+            bars = bars[bars.index < pd.Timestamp(end, tz=NEW_YORK)]
+        return bars.drop(columns="Adj Close") if auto_adjust else bars.copy()
+
+
+@pytest.fixture
+def price_conn(mem_conn, monkeypatch):
+    """A schema with two active symbols and made-up Yahoo bars. Every other source is silent."""
+    monkeypatch.setattr("quantview.data.connectors.yahoo.yf.Ticker", FakeTicker)
+    monkeypatch.setattr("quantview.data.ingest.get_active_symbols", lambda conn: ["AAPL", "MSFT"])
+    monkeypatch.setattr("quantview.data.ingest.process_alerts", lambda conn: {})
+    for source in ("fred_rates", "cboe_options", "alphavantage_equities", "fundamentals"):
+        monkeypatch.setattr(f"quantview.data.ingest.fetch_and_store_{source}", lambda *args: 0)
+    return mem_conn
+
+
+def _set_clock(monkeypatch, new_york_time: str) -> None:
+    """Make the ingest module believe it is that time in New York."""
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls.fromisoformat(new_york_time).replace(tzinfo=NEW_YORK)
+
+    monkeypatch.setattr("quantview.data.ingest.datetime", Clock)
+
+
+def _stored_prices(conn) -> list[tuple]:
+    return conn.execute("""
+        SELECT symbol, date::VARCHAR, open, high, low, close, adj_close, volume
+        FROM raw.yahoo_equities ORDER BY symbol, date
+    """).fetchall()
 
 
 class TestInsertIdempotent:
@@ -391,6 +473,31 @@ class TestRunDailyIngest:
         with pytest.raises(Exception, match="API Error"):
             run_daily_ingest(mem_conn, date="2024-01-15")
 
+    def test_stores_the_asked_date_once_per_symbol(self, price_conn):
+        for _ in range(2):
+            run_daily_ingest(price_conn, date="2024-03-05")
+
+            bar = ("2024-03-05", 101.0, 103.0, 100.0, 102.0, 101.5, 4200)
+            assert _stored_prices(price_conn) == [("AAPL", *bar), ("MSFT", *bar)]
+
+    @pytest.mark.parametrize(
+        ("day", "expected"),
+        [
+            ("2024-03-04", []),
+            ("2024-03-05", [("split", 4.0)]),
+            ("2024-03-06", [("dividend", 0.25)]),
+        ],
+    )
+    def test_records_a_real_corporate_action_once(self, price_conn, day, expected):
+        for _ in range(2):
+            run_daily_ingest(price_conn, date=day)
+
+            for table in ("core.corporate_actions", "core.corporate_actions_log"):
+                actions = price_conn.execute(
+                    f"SELECT action, ratio FROM {table} WHERE symbol = 'AAPL'"
+                ).fetchall()
+                assert actions == expected, table
+
 
 class TestRunIntradayIngest:
     """Test intraday ingestion."""
@@ -433,6 +540,34 @@ class TestRunIntradayIngest:
         mock_cboe.assert_called_once()
         mock_refresh.assert_called_once()
 
+    def test_stores_the_day_so_far_as_one_daily_bar(self, price_conn, monkeypatch):
+        """First open, highest high, lowest low, last close and the summed volume."""
+        _set_clock(monkeypatch, "2024-03-07 09:50")
+        bars = FakeTicker.five_minute
+
+        monkeypatch.setattr(FakeTicker, "five_minute", bars[:2])
+        run_intraday_ingest(price_conn)
+        bar = ("2024-03-07", 103.0, 106.0, 102.5, 105.0, 105.0, 1700)
+        assert _stored_prices(price_conn) == [("AAPL", *bar), ("MSFT", *bar)]
+
+        monkeypatch.setattr(FakeTicker, "five_minute", bars)
+        stats = run_intraday_ingest(price_conn)
+        bar = ("2024-03-07", 103.0, 106.0, 101.0, 101.75, 101.75, 3000)
+        assert _stored_prices(price_conn) == [("AAPL", *bar), ("MSFT", *bar)]
+        assert (stats["yahoo_rows"], stats["errors"]) == (2, [])
+
+    def test_does_not_replace_the_official_bar_of_a_finished_day(self, price_conn, monkeypatch):
+        """Until a day's first bar, Yahoo still answers with the bars of the day before."""
+        _set_clock(monkeypatch, "2024-03-08 09:30")
+
+        run_intraday_ingest(price_conn)
+        assert [row[-1] for row in _stored_prices(price_conn)] == [3000, 3000]
+
+        run_daily_ingest(price_conn, date="2024-03-07")
+        official = ("2024-03-07", 103.0, 106.25, 100.75, 102.0, 102.0, 5000)
+        run_intraday_ingest(price_conn)
+        assert _stored_prices(price_conn) == [("AAPL", *official), ("MSFT", *official)]
+
 
 class TestScheduler:
     """Test scheduler configuration."""
@@ -454,6 +589,30 @@ class TestScheduler:
         mock_scheduler_class.assert_called_once()
         call_kwargs = mock_scheduler_class.call_args.kwargs
         assert call_kwargs.get("timezone") is not None
+
+    @patch("quantview.data.ingest.BlockingScheduler")
+    def test_intraday_runs_every_five_minutes_from_the_open_to_the_close(
+        self, mock_scheduler_class
+    ):
+        run_scheduler()
+        triggers = {
+            call.kwargs["id"]: call.kwargs["trigger"]
+            for call in mock_scheduler_class.return_value.add_job.call_args_list
+            if call.args == (run_intraday_ingest,)
+        }
+
+        friday_evening = datetime(2024, 3, 1, 19, 0, tzinfo=NEW_YORK)
+        monday_open = datetime(2024, 3, 4, 9, 30, tzinfo=NEW_YORK)
+        assert triggers["intraday_5min"].get_next_fire_time(None, friday_evening) == monday_open
+
+        # All of Monday, over every intraday job: nothing early, nothing missing, nothing twice.
+        runs = []
+        for trigger in triggers.values():
+            run = trigger.get_next_fire_time(None, friday_evening)
+            while run < monday_open + timedelta(hours=12):
+                runs.append(run)
+                run = trigger.get_next_fire_time(run, run)
+        assert sorted(runs) == [monday_open + timedelta(minutes=5 * n) for n in range(79)]
 
 
 class TestIntegration:

@@ -21,6 +21,7 @@ import duckdb
 import pandas as pd
 import pytz
 from apscheduler.schedulers.blocking import BlockingScheduler
+from apscheduler.triggers.combining import OrTrigger
 from apscheduler.triggers.cron import CronTrigger
 
 from quantview.config import get_settings
@@ -553,6 +554,16 @@ def process_corporate_actions(
         try:
             actions = detect_corporate_actions(symbol, start, end, conn)
             for action in actions:
+                # The log has no unique key, so a second run for the same date must look first
+                logged = conn.execute(
+                    """
+                    SELECT 1 FROM core.corporate_actions_log
+                    WHERE symbol = ? AND date = ? AND action = ?
+                    """,
+                    [symbol, action["date"], action["action"]],
+                ).fetchone()
+                if logged:
+                    continue
                 conn.execute(
                     """
                     INSERT INTO core.corporate_actions_log (symbol, date, action, ratio, details, created_ts)
@@ -673,7 +684,8 @@ def run_intraday_ingest(
 ) -> dict:
     """Run intraday 5-minute snapshot ingestion.
 
-    Fetches current 5-minute bars for all active equity symbols during market hours.
+    Fetches current 5-minute bars for all active equity symbols during market hours
+    and stores the day so far as one daily bar per symbol.
 
     Args:
         conn: Optional database connection.
@@ -716,7 +728,9 @@ def run_intraday_ingest(
             for symbol in equity_symbols:
                 try:
                     ticker = connector._get_ticker(symbol)
-                    hist = ticker.history(period="1d", interval="5m", actions=True)
+                    hist = ticker.history(
+                        period="1d", interval="5m", auto_adjust=False, actions=True
+                    )
                     if not hist.empty:
                         hist = hist.reset_index()
                         # Handle both "Datetime" (intraday) and "Date" (daily) column names
@@ -729,12 +743,13 @@ def run_intraday_ingest(
                                 "Low": "low",
                                 "Close": "close",
                                 "Volume": "volume",
-                                "Adj Close": "adj_close",
                                 "Dividends": "dividends",
                                 "Stock Splits": "splits",
                             }
                         )
                         hist["symbol"] = symbol
+                        # A day's close is its adjusted close until a later split or dividend
+                        hist["adj_close"] = hist["close"]
                         # Ensure all required columns
                         for col in ["dividends", "splits"]:
                             if col not in hist.columns:
@@ -749,8 +764,29 @@ def run_intraday_ingest(
             # Convert datetime to date for primary key (we store date only in raw table)
             if "date" in df.columns:
                 df["date"] = pd.to_datetime(df["date"]).dt.date
-                # Deduplicate by (symbol, date) keeping latest
-                df = df.drop_duplicates(subset=["symbol", "date"], keep="last")
+                # Add the 5-minute bars up to one daily bar per (symbol, date)
+                df = df.groupby(["symbol", "date"], as_index=False).agg(
+                    {
+                        "open": "first",
+                        "high": "max",
+                        "low": "min",
+                        "close": "last",
+                        "volume": "sum",
+                        "adj_close": "last",
+                        "dividends": "sum",
+                        "splits": "max",  # 0.0 on every bar but the one with the split
+                    }
+                )
+                # Until today's first bar, and on holidays, Yahoo answers with the last session.
+                # Fill a gap with it, but keep a row that is there: the daily job stores the
+                # official bar, which the sum of 5-minute bars only comes close to.
+                finished = set(
+                    conn.execute(
+                        "SELECT symbol, date FROM raw.yahoo_equities WHERE date >= ? AND date < ?",
+                        [df["date"].min(), et_now.date()],
+                    ).fetchall()
+                )
+                df = df[[key not in finished for key in zip(df["symbol"], df["date"], strict=True)]]
                 stats["yahoo_rows"] = insert_idempotent(
                     conn, "raw.yahoo_equities", df, ["symbol", "date"]
                 )
@@ -792,16 +828,15 @@ def run_scheduler() -> None:
         misfire_grace_time=3600,  # 1 hour grace time
     )
 
-    # Intraday 5-min snapshots during market hours (09:30-16:00 ET, Mon-Fri)
+    # Intraday 5-min snapshots during market hours (09:30-15:55 ET, Mon-Fri). One cron
+    # expression cannot start at half past nine, so the first half hour has its own.
     scheduler.add_job(
         run_intraday_ingest,
-        trigger=CronTrigger(
-            day_of_week="mon-fri",
-            hour="9-15",
-            minute="*/5",
-            timezone=ET_TZ,
-            start_date=datetime.now(ET_TZ).replace(hour=9, minute=30, second=0, microsecond=0),
-            end_date=datetime.now(ET_TZ).replace(hour=16, minute=0, second=0, microsecond=0),
+        trigger=OrTrigger(
+            [
+                CronTrigger(day_of_week="mon-fri", hour=9, minute="30-59/5", timezone=ET_TZ),
+                CronTrigger(day_of_week="mon-fri", hour="10-15", minute="*/5", timezone=ET_TZ),
+            ]
         ),
         id="intraday_5min",
         name="Intraday 5-min Snapshots",
@@ -809,20 +844,7 @@ def run_scheduler() -> None:
         misfire_grace_time=300,  # 5 min grace time
     )
 
-    # Also run at market open (09:30) and close (16:00) for completeness
-    scheduler.add_job(
-        run_intraday_ingest,
-        trigger=CronTrigger(
-            day_of_week="mon-fri",
-            hour=9,
-            minute=30,
-            timezone=ET_TZ,
-        ),
-        id="intraday_open",
-        name="Intraday Market Open Snapshot",
-        max_instances=1,
-    )
-
+    # Also run at market close (16:00) for completeness
     scheduler.add_job(
         run_intraday_ingest,
         trigger=CronTrigger(

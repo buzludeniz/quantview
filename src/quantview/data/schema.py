@@ -224,29 +224,30 @@ CORE_SCHEMA_DDL: list[str] = [
         source
     FROM raw.fundamentals
     """,
-    # Canonical corporate actions view
+    # Canonical corporate actions view. A day without a split has 0.0 in splits (from Yahoo)
+    # or 1.0 (the column default).
     """
     CREATE OR REPLACE VIEW core.corporate_actions AS
     SELECT
         symbol,
         date,
         CASE
-            WHEN splits != 1.0 THEN 'split'
+            WHEN splits NOT IN (0.0, 1.0) THEN 'split'
             WHEN dividends > 0 THEN 'dividend'
             ELSE 'other'
         END AS action,
         CASE
-            WHEN splits != 1.0 THEN splits
+            WHEN splits NOT IN (0.0, 1.0) THEN splits
             WHEN dividends > 0 THEN dividends
             ELSE NULL
         END AS ratio,
         CASE
-            WHEN splits != 1.0 THEN 'Stock split: ' || splits::VARCHAR || ':1'
+            WHEN splits NOT IN (0.0, 1.0) THEN 'Stock split: ' || splits::VARCHAR || ':1'
             WHEN dividends > 0 THEN 'Dividend: $' || dividends::VARCHAR
             ELSE 'Corporate action'
         END AS details
     FROM raw.yahoo_equities
-    WHERE splits != 1.0 OR dividends > 0
+    WHERE splits NOT IN (0.0, 1.0) OR dividends > 0
     """,
 ]
 

@@ -45,10 +45,11 @@ class YahooConnector(BaseConnector):
         """Fetch data for a single symbol."""
         ticker = self._get_ticker(symbol)
 
-        # Fetch historical data with dividends and splits
+        # Fetch historical data with dividends and splits. yfinance stops before its
+        # ``end``, so ask for one day more to get the end date itself.
         hist = ticker.history(
             start=start,
-            end=end,
+            end=(pd.to_datetime(end) + pd.Timedelta(days=1)).strftime("%Y-%m-%d"),
             auto_adjust=False,  # Keep raw OHLCV, get adj_close separately
             actions=True,  # Include dividends and splits
         )
@@ -95,7 +96,7 @@ class YahooConnector(BaseConnector):
         Args:
             symbols: List of ticker symbols (e.g., ['AAPL', 'SPY']).
             start: Start date in YYYY-MM-DD format.
-            end: End date in YYYY-MM-DD format.
+            end: End date in YYYY-MM-DD format, included.
 
         Returns:
             DataFrame with columns matching raw.yahoo_equities schema.
