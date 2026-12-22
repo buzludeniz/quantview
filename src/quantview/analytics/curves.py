@@ -337,7 +337,7 @@ def carry_rolldown(
     """Calculate carry, roll-down, and total carry+roll for a yield curve.
 
     Carry = Forward rate - Spot rate (approximation for carry over horizon)
-    Roll-down = Spot rate at (tenor - horizon) - Spot rate at tenor
+    Roll-down = Spot rate at tenor - Spot rate at (tenor - horizon)
     Total = Carry + Roll-down
 
     Args:
@@ -386,9 +386,9 @@ def carry_rolldown(
     shifted_tenors = np.maximum(tenors - horizon, tenors.min())
     spot_shifted = interp(shifted_tenors)
 
-    # Roll-down = spot(tenor - horizon) - spot(tenor)
+    # Roll-down = spot(tenor) - spot(tenor - horizon)
     # Positive roll-down means rates fall (profit for long position)
-    roll_down = spot_shifted - spot_curve
+    roll_down = spot_curve - spot_shifted
 
     total = carry + roll_down
 

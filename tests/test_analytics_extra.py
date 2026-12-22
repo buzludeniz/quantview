@@ -45,6 +45,7 @@ from scipy.stats import norm
 from quantview.analytics import portfolio as pf
 from quantview.analytics import risk as rk
 from quantview.analytics import surface as sf
+from quantview.notebook import charts as ch
 
 # ============================================================================
 # Black-Scholes Availability Check
@@ -52,7 +53,7 @@ from quantview.analytics import surface as sf
 
 try:
     from black_scholes import OptionParams, OptionType, black_scholes_price
-    from black_scholes.surface import VolSurface
+    from black_scholes.surface import SVICurve, VolSurface
 
     HAS_BLACK_SCHOLES = True
 except ImportError:  # pragma: no cover - exercised only on a bare install
@@ -411,38 +412,43 @@ def test_aggregate_greeks_sign_conventions():
 
 # Default bin edges, and the labels the module derives from them:
 #   expiry   [0, 1/12, 0.25, 0.5, 1, 2, inf]
-#   moneyness [0, 0.9, 0.95, 1.05, 1.1, 2] labelled Deep OTM/OTM/ATM/ITM/Deep ITM
+#   moneyness [0, 0.9, 0.95, 1.05, 1.1, 2] in K/F, labelled from the holder's side.
+# In the money means exercise pays: F - K for a call, K - F for a put. A low K/F
+# is therefore ITM for a call and OTM for a put, and a high one the reverse.
 
 
 @needs_bs
 @pytest.mark.parametrize(
-    ("strike", "expiry", "expiry_bin", "moneyness_bin"),
+    ("strike", "expiry", "expiry_bin", "call_bin", "put_bin"),
     [
-        # K=100 on a 100 spot 3M call: F=101.25, so K/F=0.9877 lands in [0.95, 1.05)
-        (100.0, 0.25, "0.250-0.500", "ATM"),
-        # K=80: K/F=0.790, below the 0.90 edge -> Deep OTM
-        (80.0, 0.25, "0.250-0.500", "Deep OTM"),
-        # K=107: K/F=1.0567, inside [1.05, 1.10) -> ITM
-        (107.0, 0.25, "0.250-0.500", "ITM"),
-        # K=115: K/F=1.1358, inside [1.10, 2] -> Deep ITM
-        (115.0, 0.25, "0.250-0.500", "Deep ITM"),
+        # K=100 on a 100 spot 3M option: F=101.25, so K/F=0.9877 lands in [0.95, 1.05)
+        (100.0, 0.25, "0.250-0.500", "ATM", "ATM"),
+        # K=80: K/F=0.790, below the 0.90 edge
+        (80.0, 0.25, "0.250-0.500", "Deep ITM", "Deep OTM"),
+        # K=94: K/F=0.9283, inside [0.90, 0.95)
+        (94.0, 0.25, "0.250-0.500", "ITM", "OTM"),
+        # K=107: K/F=1.0567, inside [1.05, 1.10)
+        (107.0, 0.25, "0.250-0.500", "OTM", "ITM"),
+        # K=115: K/F=1.1358, inside [1.10, 2]
+        (115.0, 0.25, "0.250-0.500", "Deep OTM", "Deep ITM"),
         # 1-week expiry is inside the first (0, 1/12) edge pair
-        (100.0, 0.05, "0.000-0.083", "ATM"),
+        (100.0, 0.05, "0.000-0.083", "ATM", "ATM"),
         # an expiry sitting exactly on the 0.25 edge falls in the upper bin
-        (100.0, 0.25, "0.250-0.500", "ATM"),
+        (100.0, 0.25, "0.250-0.500", "ATM", "ATM"),
         # an expiry sitting exactly on the 0.5 edge also falls in the upper bin
-        (100.0, 0.5, "0.500-1.000", "ATM"),
+        (100.0, 0.5, "0.500-1.000", "ATM", "ATM"),
     ],
 )
-def test_aggregate_greeks_by_bucket_placement(strike, expiry, expiry_bin, moneyness_bin):
+def test_aggregate_greeks_by_bucket_placement(strike, expiry, expiry_bin, call_bin, put_bin):
     """Each position lands in the bin its hand-computed K/F ratio selects."""
-    pos = pf.Position("SPY", strike, expiry, "call", 1.0, 100.0, 0.20)
-    df = pf.aggregate_greeks_by_bucket([pos])
-    assert len(df) == 1
-    row = df.iloc[0]
-    assert row["expiry_bin"] == expiry_bin
-    assert row["moneyness_bin"] == moneyness_bin
-    assert row["count"] == 1
+    for option_type, moneyness_bin in (("call", call_bin), ("put", put_bin)):
+        pos = pf.Position("SPY", strike, expiry, option_type, 1.0, 100.0, 0.20)
+        df = pf.aggregate_greeks_by_bucket([pos])
+        assert len(df) == 1
+        row = df.iloc[0]
+        assert row["expiry_bin"] == expiry_bin
+        assert row["moneyness_bin"] == moneyness_bin, option_type
+        assert row["count"] == 1
 
 
 @needs_bs
@@ -484,7 +490,7 @@ def test_aggregate_greeks_by_bucket_separates_different_buckets():
     assert pairs == {
         ("0.250-0.500", "ATM"),
         ("1.000-2.000", "ATM"),
-        ("0.250-0.500", "Deep OTM"),
+        ("0.250-0.500", "Deep ITM"),
     }
     assert df["count"].sum() == 3
 
@@ -502,15 +508,15 @@ def test_aggregate_greeks_by_bucket_notional_uses_absolute_quantity():
 
 
 @needs_bs
-def test_aggregate_greeks_by_bucket_custom_edges_change_labels():
+@pytest.mark.parametrize(("option_type", "moneyness_bin"), [("call", "ITM"), ("put", "OTM")])
+def test_aggregate_greeks_by_bucket_custom_edges_change_labels(option_type, moneyness_bin):
     """Caller-supplied expiry edges are reflected in the labels.
 
-    The moneyness labels are a fixed five-element list, independent of the
-    edges passed in, so custom edges only renumber the buckets: with edges
-    [0, 1.0, 2.0] an ATM-ish K/F of 0.988 falls in the first bucket, which
-    carries the first label in that fixed list.
+    The moneyness names count buckets from the one that holds the forward, so
+    they stay on the right side for any edges: with [0, 1.0, 2.0] a K/F of 0.975
+    is one bucket below it.
     """
-    pos = pf.Position("SPY", 100.0, 0.5, "call", 1.0, 100.0, 0.20)
+    pos = pf.Position("SPY", 100.0, 0.5, option_type, 1.0, 100.0, 0.20)
     df = pf.aggregate_greeks_by_bucket(
         [pos],
         expiry_bins=[0, 0.5, 1.0],
@@ -519,7 +525,7 @@ def test_aggregate_greeks_by_bucket_custom_edges_change_labels():
     assert len(df) == 1
     # expiry 0.5 sits on the lower edge of [0.5, 1.0) -> "0.500-1.000"
     assert df.iloc[0]["expiry_bin"] == "0.500-1.000"
-    assert df.iloc[0]["moneyness_bin"] == "Deep OTM"
+    assert df.iloc[0]["moneyness_bin"] == moneyness_bin
 
 
 @needs_bs
@@ -581,7 +587,11 @@ def test_pnl_waterfall_columns_and_total_row(two_position_book):
 
 @needs_bs
 def test_pnl_waterfall_components_hand_computed(call_position):
-    """Every first-order component equals Greek x shock x quantity x 100."""
+    """Every first-order component equals Greek x shock x quantity x 100.
+
+    The shock has to be counted in the Greek's own unit: vol points for vega,
+    days for theta, percentage points for rho.
+    """
     d_spot, d_vol, d_rate, decay = 1.5, 0.02, 0.0025, 1 / 365
     df = pf.pnl_waterfall(
         [call_position],
@@ -596,9 +606,46 @@ def test_pnl_waterfall_components_hand_computed(call_position):
 
     assert row["delta_pnl"] == pytest.approx(ref["delta"] * d_spot * qty * 100, rel=1e-12)
     assert row["gamma_pnl"] == pytest.approx(0.5 * ref["gamma"] * d_spot**2 * qty * 100, rel=1e-12)
-    assert row["vega_pnl"] == pytest.approx(ref["vega"] * d_vol * qty * 100, rel=1e-12)
-    assert row["theta_pnl"] == pytest.approx(ref["theta"] * decay * qty * 100, rel=1e-12)
-    assert row["rho_pnl"] == pytest.approx(ref["rho"] * d_rate * qty * 100, rel=1e-12)
+    vol_points, days, rate_points = d_vol / PERCENT, decay * DAYS_PER_YEAR, d_rate / PERCENT
+    assert row["vega_pnl"] == pytest.approx(ref["vega"] * vol_points * qty * 100, rel=1e-12)
+    assert row["theta_pnl"] == pytest.approx(ref["theta"] * days * qty * 100, rel=1e-12)
+    assert row["rho_pnl"] == pytest.approx(ref["rho"] * rate_points * qty * 100, rel=1e-12)
+
+
+@needs_bs
+def test_pnl_waterfall_matches_published_greeks():
+    """Hull, "Options, Futures, and Other Derivatives", the Greek letters example.
+
+    For S=49, K=50, r=5%, vol=20% and 20 weeks the book gives a vega of 12.1, a
+    theta of -4.31 a year and a rho of 8.91 per share. One contract of 100 shares
+    therefore moves by 12.1 for a vol point, by -4.31 / 365 * 100 = -1.18 for a
+    calendar day and by 8.91 for a rate move of one percentage point.
+    """
+    pos = pf.Position("HULL", 50.0, 0.3846, "call", 1.0, 49.0, 0.20, 0.05)
+    row = pf.pnl_waterfall([pos], {}, {"HULL": 0.01}, {"HULL": 0.01}, 1 / 365).iloc[0]
+    assert row["vega_pnl"] == pytest.approx(12.1, abs=0.05)
+    assert row["theta_pnl"] == pytest.approx(-1.18, abs=0.005)
+    assert row["rho_pnl"] == pytest.approx(8.91, abs=0.005)
+
+
+@needs_bs
+@pytest.mark.parametrize(
+    ("d_vol", "d_rate", "decay", "exact"),
+    [
+        pytest.param(0.01, 0.0, 0.0, 872.44, id="one-vol-point"),
+        pytest.param(0.0, 0.0, 1 / 365, -130.68, id="one-day"),
+        pytest.param(0.0, 0.0001, 0.0, 6.37, id="one-basis-point"),
+    ],
+)
+def test_pnl_waterfall_first_order_explains_a_small_move(
+    call_position, d_vol, d_rate, decay, exact
+):
+    """On a small move the estimate has to sit next to the full repricing."""
+    row = pf.pnl_waterfall(
+        [call_position], {}, {"SPY": d_vol}, {"SPY": d_rate}, time_decay=decay
+    ).iloc[0]
+    assert row["exact_pnl"] == pytest.approx(exact, abs=0.01)
+    assert row["first_order_pnl"] == pytest.approx(row["exact_pnl"], rel=0.02)
 
 
 @needs_bs
@@ -1232,6 +1279,21 @@ def test_risk_limits_check_reports_no_breach_when_inside_limits(call_position):
     assert len(df) == 5
     assert not df["breach"].any()
     assert (df["utilization_pct"] < 100.0).all()
+
+
+@needs_bs
+def test_risk_limits_check_accepts_the_negative_theta_limit_it_documents(call_position):
+    """A limit is a size, so -10000 allows a theta of -1.3 and -1 does not."""
+    documented = {"delta": 1000, "gamma": 500, "vega": 2000, "theta": -10000}
+    df = rk.risk_limits_check([call_position], documented)
+    assert not df["breach"].any()
+
+    theta = reference_greeks(455.0, 450.0, 0.25, 0.05, 0.20)["theta"] * 10.0
+    assert df.iloc[3]["utilization_pct"] == pytest.approx(-theta / 10000 * 100, rel=1e-12)
+
+    tight = rk.risk_limits_check([call_position], {"theta": -1.0}).iloc[0]
+    assert bool(tight["breach"]) is True
+    assert tight["utilization_pct"] == pytest.approx(-theta * 100, rel=1e-12)
 
 
 @needs_bs
@@ -2032,9 +2094,67 @@ def test_compute_term_structure_sorted_by_expiry(surfaces_by_expiry):
     assert df["Expiry"].tolist() == sorted(surfaces_by_expiry)
 
 
+class _RecordingCurve:
+    """An SVI slice that remembers every log-moneyness it was asked for."""
+
+    def __init__(self, curve):
+        self.curve = curve
+        self.asked: list[float] = []
+
+    def implied_volatility(self, k, maturity):
+        self.asked.append(k)
+        return self.curve.implied_volatility(k, maturity)
+
+    def jump_wings_parameters(self, maturity):
+        return self.curve.jump_wings_parameters(maturity)
+
+
 @needs_bs
-def test_compute_term_structure_detects_a_negative_skew(smile_strikes):
-    """Vol falling as strike rises (put skew) shows up as negative 25d skew."""
+@pytest.mark.parametrize("expiry", [0.25, 1.0])
+@pytest.mark.parametrize(
+    "skew_of",
+    [
+        pytest.param(
+            lambda surfaces: sf.compute_term_structure(surfaces)["25d Skew"].iloc[0], id="table"
+        ),
+        pytest.param(
+            lambda surfaces: ch.term_structure_chart(surfaces, show_atm=False).data[0].y[0],
+            id="chart",
+        ),
+    ],
+)
+def test_term_structure_strikes_price_back_to_25_delta(skew_of, expiry):
+    """The strikes behind the skew are the 25-delta put and call of the smile.
+
+    Each strike is priced back with the vol the smile has there: with w the total
+    variance and k = ln(K/F), d1 = -k / sqrt(w) + sqrt(w) / 2, the call delta is
+    N(d1) and the put delta N(d1) - 1. The put is the strike below the forward.
+    """
+    svi = SVICurve(0.04, 0.10, -0.30, 0.0, 0.15)
+    curve = _RecordingCurve(svi)
+    surface = types.SimpleNamespace(fit=lambda: types.SimpleNamespace(curve=curve))
+
+    skew = skew_of({expiry: surface})
+
+    k_put, k_atm, k_call = sorted(curve.asked)
+    assert k_atm == 0.0
+
+    def n_d1(k):
+        root_w = math.sqrt(svi.total_variance(k))
+        return norm.cdf(-k / root_w + root_w / 2)
+
+    assert n_d1(k_call) == pytest.approx(0.25, abs=0.02)
+    assert n_d1(k_put) - 1.0 == pytest.approx(-0.25, abs=0.02)
+    # rho < 0 lifts the put wing, and skew is put vol minus call vol.
+    assert skew > 0
+
+
+@needs_bs
+def test_compute_term_structure_detects_a_put_skew(smile_strikes):
+    """Vol falling as strike rises: puts cost more vol, so put minus call is positive.
+
+    The jump-wings skew is the slope of vol in strike, so it has the other sign.
+    """
     forward = 100.0 * math.exp(0.05 * 1.0)
     log_moneyness = np.log(smile_strikes / forward)
     vols = 0.22 - 0.15 * log_moneyness + 0.15 * np.abs(log_moneyness)
@@ -2047,14 +2167,14 @@ def test_compute_term_structure_detects_a_negative_skew(smile_strikes):
         dividend_yield=0.0,
     )
     row = sf.compute_term_structure({1.0: surface}).iloc[0]
-    assert row["25d Skew"] < 0
+    assert row["25d Skew"] > 0
     assert row["ATM Skew (JW)"] < 0
     # The put wing is loaded, the call wing is nearly flat.
     assert row["Put Wing"] > row["Call Wing"]
 
 
 @needs_bs
-def test_compute_term_structure_detects_a_positive_skew(smile_strikes):
+def test_compute_term_structure_detects_a_call_skew(smile_strikes):
     """The mirror-image smile flips the sign of every skew measure."""
     forward = 100.0 * math.exp(0.05 * 1.0)
     log_moneyness = np.log(smile_strikes / forward)
@@ -2068,7 +2188,7 @@ def test_compute_term_structure_detects_a_positive_skew(smile_strikes):
         dividend_yield=0.0,
     )
     row = sf.compute_term_structure({1.0: surface}).iloc[0]
-    assert row["25d Skew"] > 0
+    assert row["25d Skew"] < 0
     assert row["ATM Skew (JW)"] > 0
     assert row["Call Wing"] > row["Put Wing"]
 

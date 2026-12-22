@@ -23,6 +23,7 @@ from quantview.analytics.curves import (
     nss_spot_rate,
     par_curve,
 )
+from quantview.notebook.charts import yield_curve_carry_roll
 
 # ============================================================================
 # Fixtures
@@ -420,8 +421,8 @@ def test_carry_rolldown_positive_slope(simple_curve):
 
     # On upward sloping curve: forward > spot => positive carry
     assert np.all(carry > -0.001)  # Allow small numerical errors
-    # Roll-down: spot(tenor-1) < spot(tenor) => negative roll-down
-    assert np.all(roll < 0.001)
+    # Roll-down: spot(tenor-1) < spot(tenor) => the yield falls => positive roll-down
+    assert np.all(roll > -0.001)
     # The headline number is the sum of the two components.
     np.testing.assert_allclose(total, carry + roll, rtol=1e-9, atol=1e-12)
 
@@ -436,9 +437,45 @@ def test_carry_rolldown_inverted_curve(inverted_curve):
 
     # On inverted curve: forward < spot => negative carry
     assert np.all(carry < 0.001)
-    # Roll-down: spot(tenor-1) > spot(tenor) => positive roll-down
-    assert np.all(roll > -0.001)
+    # Roll-down: spot(tenor-1) > spot(tenor) => the yield rises => negative roll-down
+    assert np.all(roll < 0.001)
     np.testing.assert_allclose(total, carry + roll, rtol=1e-9, atol=1e-12)
+
+
+@pytest.mark.parametrize(
+    "roll_down",
+    [
+        pytest.param(
+            lambda tenors, spot: carry_rolldown(spot, spot, horizon=1.0, tenors=tenors)[1],
+            id="curves",
+        ),
+        pytest.param(
+            lambda tenors, spot: (
+                np.array(yield_curve_carry_roll(tenors, spot, spot, horizon=1.0).data[1].y) / 100
+            ),
+            id="chart",
+        ),
+    ],
+)
+@pytest.mark.parametrize("slope", [0.02, -0.02], ids=["upward", "inverted"])
+def test_roll_down_is_what_a_bond_earns_by_ageing(roll_down, slope):
+    """Hold a zero-coupon bond for a year while the curve stays where it is.
+
+    It is bought at the t-year yield and sold at the (t-1)-year yield, so its log
+    return is y(t) * t - y(t-1) * (t-1) = y(t) + (t-1) * (y(t) - y(t-1)). The last
+    bracket is the roll-down, a gain when the curve slopes up.
+    """
+    tenors = np.arange(1.0, 11.0)
+    spot = 0.05 - slope * np.exp(-tenors / 3.0)
+    price = np.exp(-spot * tenors)
+    year_return = np.log(price[:-1] / price[1:])
+
+    roll = roll_down(tenors, spot)
+
+    # The 1-year bond matures at the horizon and earns its yield, so it has no roll-down.
+    assert roll[0] == pytest.approx(0.0, abs=1e-12)
+    assert np.all(np.sign(roll[1:]) == np.sign(slope))
+    np.testing.assert_allclose(spot[1:] + (tenors[1:] - 1.0) * roll[1:], year_return, rtol=1e-9)
 
 
 def test_carry_rolldown_mismatched_lengths():

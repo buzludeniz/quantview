@@ -881,20 +881,9 @@ def yield_curve_carry_roll(
     Returns:
         Plotly Figure with carry/roll visualization.
     """
-    # Carry = forward rate - spot rate (approx)
-    # Roll-down = spot rate at (tenor - horizon) - spot rate at tenor
-    carry = forward_rates - spot_rates
+    from quantview.analytics.curves import carry_rolldown
 
-    # Roll-down: interpolate spot at tenor - horizon
-    from scipy.interpolate import interp1d
-
-    interp = interp1d(
-        tenors, spot_rates, kind="cubic", fill_value="extrapolate", bounds_error=False
-    )
-    spot_shifted = interp(np.maximum(tenors - horizon, 0.01))
-    roll_down = spot_shifted - spot_rates
-
-    total_carry_roll = carry + roll_down
+    carry, roll_down, total_carry_roll = carry_rolldown(spot_rates, forward_rates, horizon, tenors)
 
     fig = go.Figure()
 
@@ -1429,8 +1418,9 @@ def term_structure_chart(
             sigma_atm = atm_iv
             sqrt_T = np.sqrt(T)
 
-            k_call = d1_call * sigma_atm * sqrt_T - 0.5 * sigma_atm**2 * T
-            k_put = d1_put * sigma_atm * sqrt_T - 0.5 * sigma_atm**2 * T
+            # d1 gives ln(F/K); the smile is quoted in k = ln(K/F), its negative.
+            k_call = 0.5 * sigma_atm**2 * T - d1_call * sigma_atm * sqrt_T
+            k_put = 0.5 * sigma_atm**2 * T - d1_put * sigma_atm * sqrt_T
 
             iv_call_25d = fit.curve.implied_volatility(k_call, T)
             iv_put_25d = fit.curve.implied_volatility(k_put, T)

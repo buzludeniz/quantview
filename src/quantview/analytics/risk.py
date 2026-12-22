@@ -293,7 +293,8 @@ def risk_limits_check(
 
     Args:
         positions: List of Position objects.
-        limits: Dict mapping greek -> max absolute value.
+        limits: Dict mapping greek -> max absolute value. The sign is ignored, so a
+                theta limit may be given as a negative number.
                 e.g., {"delta": 1000, "gamma": 500, "vega": 2000, "theta": -10000}
 
     Returns:
@@ -308,8 +309,8 @@ def risk_limits_check(
     for greek, limit in limits.items():
         if greek in current:
             val = current[greek]
-            util = abs(val) / limit if limit != 0 else np.inf
-            breach = abs(val) > limit
+            util = abs(val) / abs(limit) if limit != 0 else np.inf
+            breach = abs(val) > abs(limit)
             rows.append(
                 {
                     "greek": greek,
