@@ -168,6 +168,8 @@ def aggregate_greeks_by_bucket(
 
     Returns:
         DataFrame with columns: expiry_bin, moneyness_bin, delta, gamma, vega, theta, rho, notional, count
+        moneyness_bin counts buckets from the one that holds the forward (K/F = 1, ATM).
+        A bucket below it is ITM for a call and OTM for a put, one above it the reverse.
     """
     if black_scholes_greeks is None:
         raise ImportError("black_scholes package required")
@@ -181,6 +183,7 @@ def aggregate_greeks_by_bucket(
         f"{expiry_bins[i]:.3f}-{expiry_bins[i + 1]:.3f}" for i in range(len(expiry_bins) - 1)
     ]
     moneyness_labels = ["Deep OTM", "OTM", "ATM", "ITM", "Deep ITM"]
+    atm_idx = int(np.searchsorted(moneyness_bins, 1.0, side="right") - 1)
 
     rows = []
     for pos in positions:
@@ -197,14 +200,17 @@ def aggregate_greeks_by_bucket(
 
         # Find moneyness bin
         mny_idx = int(np.searchsorted(moneyness_bins, moneyness, side="right") - 1)
-        mny_idx = max(0, min(mny_idx, len(moneyness_labels) - 1))
+        # Strikes below the forward are in the money for a call, above it for a put.
+        itm_steps = atm_idx - mny_idx if pos.option_type == "call" else mny_idx - atm_idx
+        label_idx = moneyness_labels.index("ATM") + itm_steps
+        label_idx = max(0, min(label_idx, len(moneyness_labels) - 1))
 
         notional = abs(pos.quantity) * pos.spot * 100  # Assuming 100 multiplier
 
         rows.append(
             {
                 "expiry_bin": expiry_labels[expiry_idx],
-                "moneyness_bin": moneyness_labels[mny_idx],
+                "moneyness_bin": moneyness_labels[label_idx],
                 "delta": g.delta * pos.quantity,
                 "gamma": g.gamma * pos.quantity,
                 "vega": g.vega * pos.quantity,
@@ -270,6 +276,8 @@ def pnl_waterfall(
     if black_scholes_greeks is None:
         raise ImportError("black_scholes package required")
 
+    from black_scholes import DAYS_PER_YEAR, PERCENT
+
     rows = []
     for pos in positions:
         params = pos.to_option_params()
@@ -286,12 +294,14 @@ def pnl_waterfall(
 
         qty = pos.quantity
 
-        # First-order P&L components
+        # First-order P&L components. The kernel quotes vega and rho per 1% move and
+        # theta per calendar day, so the absolute changes and the time in years are
+        # converted to those units first.
         delta_pnl = g.delta * dS * qty * 100
         gamma_pnl = 0.5 * g.gamma * (dS**2) * qty * 100
-        vega_pnl = g.vega * dVol * qty * 100
-        theta_pnl = g.theta * time_decay * qty * 100
-        rho_pnl = g.rho * dRate * qty * 100
+        vega_pnl = g.vega * (dVol / PERCENT) * qty * 100
+        theta_pnl = g.theta * (time_decay * DAYS_PER_YEAR) * qty * 100
+        rho_pnl = g.rho * (dRate / PERCENT) * qty * 100
 
         # Total first-order approximation
         total_first_order = delta_pnl + gamma_pnl + vega_pnl + theta_pnl + rho_pnl

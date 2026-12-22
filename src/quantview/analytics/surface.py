@@ -429,14 +429,14 @@ def compute_term_structure(
             d1_put = norm.ppf(1 - delta)
 
             # d1 = (ln(F/K) + 0.5*σ²T) / (σ√T)
-            # Solve for K: ln(F/K) = d1*σ√T - 0.5*σ²T
+            # Solve for K: ln(F/K) = d1*σ√T - 0.5*σ²T, and the smile is quoted in
+            # k = ln(K/F), which is the negative of that.
             # This is implicit since σ depends on K. Use ATM vol as approximation.
             sigma_atm = atm_iv
             sqrt_T = np.sqrt(T)
 
-            # Iterate to find consistent strike for 25-delta
-            k_call = d1_call * sigma_atm * sqrt_T - 0.5 * sigma_atm**2 * T
-            k_put = d1_put * sigma_atm * sqrt_T - 0.5 * sigma_atm**2 * T
+            k_call = 0.5 * sigma_atm**2 * T - d1_call * sigma_atm * sqrt_T
+            k_put = 0.5 * sigma_atm**2 * T - d1_put * sigma_atm * sqrt_T
 
             # Get IV at these log-moneyness
             iv_call_25d = fit.curve.implied_volatility(k_call, T)
