@@ -549,6 +549,24 @@ class TestRunDailyIngest:
                 ).fetchall()
                 assert actions == expected, table
 
+    def test_logs_every_symbol_date_and_action(self, price_conn):
+        """The look for an action that is already logged needs its symbol, its date and its kind."""
+        for _ in range(2):
+            for day in ("2024-03-05", "2024-03-06", "2024-03-07"):
+                run_daily_ingest(price_conn, date=day)
+
+        logged = price_conn.execute(
+            "SELECT symbol, CAST(date AS VARCHAR), action, ratio FROM core.corporate_actions_log "
+            "ORDER BY symbol, date, action"
+        ).fetchall()
+        actions = [
+            ("2024-03-05", "split", 4.0),
+            ("2024-03-06", "dividend", 0.25),
+            ("2024-03-07", "dividend", 0.5),
+            ("2024-03-07", "split", 2.0),
+        ]
+        assert logged == [(symbol, *action) for symbol in ("AAPL", "MSFT") for action in actions]
+
 
 class TestRunIntradayIngest:
     """Test intraday ingestion."""

@@ -102,6 +102,7 @@ quantview/
 | `alert_thresholds.volume_spike_ratio` | Volume spike ratio | `3.0` |
 | `email_smtp.*` | SMTP configuration for alerts | See config.yaml |
 | `fred_api_key` | FRED API key for macro data | `""` |
+| `alphavantage_api_key` | Paid Alpha Vantage key for its prices and fundamentals | `""` |
 
 Environment variables override config.yaml values with prefix `QUANTVIEW_` and double underscore for nesting:
 ```bash
