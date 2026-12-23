@@ -437,8 +437,7 @@ def fetch_and_store_cboe_options(
     with CboeConnector() as connector:
         df = connector.fetch(symbols, "", "")
 
-    if df.empty:
-        logger.warning("No CBOE options data returned")
+    if df.empty:  # The connector has logged why
         return 0
 
     # Ensure snapshot_ts is present
@@ -653,15 +652,18 @@ def run_daily_ingest(
             conn, equity_symbols[:50]
         )  # Limit for API
 
-        # Fetch Alpha Vantage equities (as backup)
-        stats["alphavantage_rows"] = fetch_and_store_alphavantage_equities(
-            conn, equity_symbols, target_date, target_date
-        )
+        if AlphaVantageConnector().api_key:
+            # Fetch Alpha Vantage equities (as backup)
+            stats["alphavantage_rows"] = fetch_and_store_alphavantage_equities(
+                conn, equity_symbols, target_date, target_date
+            )
 
-        # Fetch fundamentals (weekly-ish, but run daily for any new)
-        stats["fundamentals_rows"] = fetch_and_store_fundamentals(
-            conn, equity_symbols[:100]
-        )  # Limit for API
+            # Fetch fundamentals (weekly-ish, but run daily for any new)
+            stats["fundamentals_rows"] = fetch_and_store_fundamentals(
+                conn, equity_symbols[:100]
+            )  # Limit for API
+        else:
+            logger.warning("No Alpha Vantage API key, skipping its equities and fundamentals")
 
         # Process corporate actions
         stats["corporate_actions"] = process_corporate_actions(

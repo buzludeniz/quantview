@@ -1,7 +1,9 @@
 """Tests for QuantView data ingestion pipeline."""
 
 import contextlib
+import json
 from datetime import datetime, timedelta
+from types import SimpleNamespace
 from typing import ClassVar
 from unittest.mock import MagicMock, patch
 from zoneinfo import ZoneInfo
@@ -9,6 +11,7 @@ from zoneinfo import ZoneInfo
 import duckdb
 import pandas as pd
 import pytest
+import requests
 
 from quantview.data.ingest import (
     fetch_and_store_alphavantage_equities,
@@ -339,6 +342,31 @@ class TestFetchAndStoreCboeOptions:
         count = mem_conn.execute("SELECT COUNT(*) FROM raw.cboe_options").fetchone()[0]
         assert count == 4
 
+    @patch("quantview.data.connectors.cboe.requests.Session.get")
+    def test_stores_the_flat_list_that_cboe_publishes(self, mock_get, mem_conn):
+        """An adjusted contract must not take the place of the normal one with the same key."""
+        numbers = {"bid": 10.5, "ask": 11.0, "volume": 100.0, "open_interest": 500.0}
+        mock_get.return_value.json.return_value = {
+            "data": {
+                "options": [
+                    {"option": "BABA2260116C00167500", **numbers, "bid": 20.0, "ask": 21.0},
+                    {"option": "BABA260116C00167500", **numbers},
+                    {"option": "BABA260116P00167500", **numbers},
+                ]
+            }
+        }
+
+        fetch_and_store_cboe_options(mem_conn, ["BABA"])
+
+        stored = mem_conn.execute("""
+            SELECT underlying, expiry::VARCHAR, strike, option_right, mid, volume, open_interest
+            FROM raw.cboe_options ORDER BY option_right
+        """).fetchall()
+        assert stored == [
+            ("BABA", "2026-01-16", 167.5, "C", 10.75, 100, 500),
+            ("BABA", "2026-01-16", 167.5, "P", 10.75, 100, 500),
+        ]
+
 
 class TestFetchAndStoreAlphaVantageEquities:
     """Test Alpha Vantage equities fetch and store."""
@@ -448,8 +476,10 @@ class TestRunDailyIngest:
         mock_fred,
         mock_yahoo,
         mem_conn,
+        monkeypatch,
     ):
         """Test daily ingest runs all steps."""
+        monkeypatch.setenv("ALPHAVANTAGE_API_KEY", "test-key")
         mock_yahoo.return_value = 100
         mock_fred.return_value = 20
         mock_cboe.return_value = 50
@@ -636,6 +666,107 @@ class TestRunIntradayIngest:
         run_intraday_ingest(price_conn)
 
         assert _stored_prices(price_conn) == [("AAPL", *self.official), ("MSFT", *self.official)]
+
+
+class FakeFred:
+    """fredapi.Fred with one made-up rate for the asked day, or NaN if FRED has none."""
+
+    without_value: ClassVar[set[str]] = set()
+
+    def __init__(self, api_key):
+        pass
+
+    def get_series(self, series_id, observation_start, observation_end):
+        rate = float("nan") if series_id in self.without_value else 4.5
+        return pd.Series({pd.Timestamp(observation_start): rate})
+
+
+class TestClosedSources:
+    """Both jobs over the whole default universe while CBOE and Alpha Vantage are closed."""
+
+    @pytest.fixture(autouse=True)
+    def sources(self, monkeypatch):
+        """Yahoo and FRED answer, the other two refuse. Count the waiting instead of doing it."""
+        self.keys = SimpleNamespace(fred_api_key="test-key", alphavantage_api_key="test-key")
+        self.answers = {"cdn.cboe.com": 403, "www.alphavantage.co": 403}
+        self.asked = []
+        self.slept = []
+
+        def get(session, url, **kwargs):
+            host = url.split("/")[2]
+            self.asked.append(host)
+            answer = self.answers[host]
+            response = requests.Response()
+            response.status_code = answer if isinstance(answer, int) else 200
+            response._content = json.dumps(answer).encode()
+            return response
+
+        monkeypatch.setattr("requests.Session.get", get)
+        monkeypatch.setattr("time.sleep", self.slept.append)
+        monkeypatch.setattr("quantview.data.connectors.yahoo.yf.Ticker", FakeTicker)
+        monkeypatch.setattr("quantview.data.connectors.fred.Fred", FakeFred)
+        monkeypatch.setattr("quantview.data.ingest.process_alerts", lambda conn: {})
+        for source in ("fred", "alphavantage"):
+            monkeypatch.setattr(
+                f"quantview.data.connectors.{source}.get_settings", lambda: self.keys
+            )
+            monkeypatch.delenv(f"{source.upper()}_API_KEY", raising=False)
+
+    @pytest.mark.parametrize(
+        "refusal",
+        [
+            {"Error Message": "the parameter apikey is invalid or missing."},
+            {"Information": "This is a premium endpoint."},
+            {"Note": "Our standard API rate limit is 25 requests per day."},
+            403,
+        ],
+        ids=["error", "information", "note", "403"],
+    )
+    def test_a_daily_run_asks_for_less_than_a_minute_of_waiting(self, mem_conn, refusal):
+        self.answers["www.alphavantage.co"] = refusal
+
+        stats = run_daily_ingest(mem_conn, date="2024-03-06")
+
+        assert stats["yahoo_rows"] == stats["symbols_processed"] > 100
+        assert sum(self.slept) < 60
+
+    def test_a_5_minute_run_does_not_wait(self, mem_conn, caplog):
+        caplog.set_level("WARNING")
+
+        stats = run_intraday_ingest(mem_conn)
+
+        assert stats["yahoo_rows"] == stats["symbols_processed"] > 100
+        assert self.asked == ["cdn.cboe.com"]
+        assert self.slept == []
+        assert len(caplog.messages) == 1
+        assert caplog.messages[0].startswith("CBOE refused the options of ")
+
+    def test_without_keys_a_daily_run_does_not_wait_and_leaves_alpha_vantage(
+        self, mem_conn, caplog
+    ):
+        self.keys.fred_api_key = self.keys.alphavantage_api_key = ""
+        caplog.set_level("INFO")
+
+        stats = run_daily_ingest(mem_conn, date="2024-03-06")
+
+        assert stats["yahoo_rows"] == stats["symbols_processed"] > 100
+        assert self.asked == ["cdn.cboe.com"]
+        assert self.slept == []
+        assert [
+            line
+            for line in caplog.messages
+            if "Alpha Vantage" in line or line.startswith("Fetching fundamentals")
+        ] == ["No Alpha Vantage API key, skipping its equities and fundamentals"]
+
+    def test_a_rate_without_a_value_does_not_stop_a_daily_run(self, mem_conn, monkeypatch):
+        """The table refuses an empty rate, and FRED has none for a holiday."""
+        monkeypatch.setattr(FakeFred, "without_value", {"DGS10"})
+
+        stats = run_daily_ingest(mem_conn, date="2024-03-06")
+
+        stored = mem_conn.execute("SELECT series_id FROM raw.fred_rates").fetchall()
+        assert ("DGS10",) not in stored
+        assert len(stored) == stats["fred_series_processed"] - 1 > 1
 
 
 class TestScheduler:

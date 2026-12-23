@@ -8,7 +8,7 @@ import pandas as pd
 from fredapi import Fred
 
 from quantview.config import get_settings
-from quantview.data.connectors.base import BaseConnector
+from quantview.data.connectors.base import BaseConnector, SourceRefusedError
 
 logger = logging.getLogger(__name__)
 
@@ -57,7 +57,7 @@ class FredConnector(BaseConnector):
         """Get or create FRED client."""
         if self._fred is None:
             if not self.api_key:
-                raise ValueError(
+                raise SourceRefusedError(
                     "FRED API key required. Set QUANTVIEW_FRED_API_KEY in config.yaml, "
                     "or pass api_key to FredConnector constructor, or set FRED_API_KEY env var."
                 )
@@ -68,12 +68,12 @@ class FredConnector(BaseConnector):
         """Fetch a single FRED series."""
         fred = self._get_fred()
 
-        # Fetch series data
+        # Fetch series data. A day without a value, such as a holiday, comes as NaN.
         data = fred.get_series(
             series_id,
             observation_start=start,
             observation_end=end,
-        )
+        ).dropna()
 
         if data.empty:
             logger.warning(

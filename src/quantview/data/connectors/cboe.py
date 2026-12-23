@@ -1,14 +1,16 @@
 """CBOE Data Connector for option chains with Greeks."""
 
 import logging
+import re
 import time
+from datetime import datetime
 from types import TracebackType
 from typing import Literal
 
 import pandas as pd
 import requests
 
-from quantview.data.connectors.base import BaseConnector
+from quantview.data.connectors.base import BaseConnector, SourceRefusedError
 
 logger = logging.getLogger(__name__)
 
@@ -76,7 +78,7 @@ class CboeConnector(BaseConnector):
         """Fetch raw options chain data from CBOE."""
         url = CBOE_OPTIONS_CHAIN_URL.format(symbol=symbol.upper())
         response = self._session.get(url, timeout=self.timeout)
-        response.raise_for_status()
+        self._check_status(response)
         data: dict = response.json()
         return data
 
@@ -86,6 +88,8 @@ class CboeConnector(BaseConnector):
 
         # Extract options data from CBOE response
         options_data = data.get("data", {}).get("options", {})
+        if isinstance(options_data, list):
+            return self._parse_contract_list(symbol, options_data)
 
         for expiry_str, strikes_data in options_data.items():
             try:
@@ -141,6 +145,39 @@ class CboeConnector(BaseConnector):
         df = pd.DataFrame(rows, columns=self.REQUIRED_COLUMNS)
         return df
 
+    def _parse_contract_list(self, symbol: str, contracts: list[dict]) -> pd.DataFrame:
+        """Parse a flat list of contracts, each named by its OCC symbol.
+
+        The symbol is the root, the expiry as YYMMDD, C or P, and the strike in thousandths:
+        SPY260116C00450500 is a SPY call at 450.50. Only contracts with the root of the stock
+        itself are kept. A digit behind it, as in SPY7260116C00450500, marks a contract that does
+        not deliver the usual 100 shares. In the table it could take the place of the normal
+        contract with the same expiry and strike, at another price.
+        """
+        root = re.sub(r"[^A-Z0-9]", "", symbol.upper())
+        occ_symbol = re.compile(root + r"(\d{6})([CP])(\d{8})")
+        rows = []
+
+        for contract in contracts:
+            match = occ_symbol.fullmatch(contract["option"])
+            if not match:
+                continue
+
+            expiry, right, strike = match.groups()
+            bid = contract.get("bid")
+            ask = contract.get("ask")
+            row = {
+                **contract,
+                "underlying": symbol.upper(),
+                "expiry": datetime.strptime(expiry, "%y%m%d").date(),
+                "strike": int(strike) / 1000,
+                "option_right": right,
+                "mid": (bid + ask) / 2 if bid is not None and ask is not None else None,
+            }
+            rows.append(row)
+
+        return pd.DataFrame(rows, columns=self.REQUIRED_COLUMNS)
+
     def _fetch_single(self, symbol: str) -> pd.DataFrame:
         """Fetch options chain for a single underlying symbol."""
         raw_data = self._execute_with_retry(self._fetch_options_chain, symbol)
@@ -181,14 +218,21 @@ class CboeConnector(BaseConnector):
 
         for symbol in symbols:
             try:
-                df = self._execute_with_retry(self._fetch_single, symbol)
+                df = self._fetch_single(symbol)
                 if not df.empty:
                     # Add snapshot timestamp
                     df["snapshot_ts"] = pd.Timestamp.now()
                     all_data.append(df)
+            except SourceRefusedError as e:
+                logger.warning("CBOE refused the options of %s, skipping the others: %s", symbol, e)
+                if not all_data:
+                    return pd.DataFrame(columns=[*self.REQUIRED_COLUMNS, "snapshot_ts"])
+                break
             except Exception as e:
                 logger.error("Failed to fetch CBOE data for %s: %s", symbol, e)
                 # Continue with other symbols
+            if self._gives_up(bool(all_data)):
+                break
 
         if not all_data:
             logger.warning("No options data fetched for any symbols")

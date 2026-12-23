@@ -11,7 +11,7 @@ import pandas as pd
 import requests
 
 from quantview.config import get_settings
-from quantview.data.connectors.base import BaseConnector
+from quantview.data.connectors.base import BaseConnector, SourceRefusedError
 
 logger = logging.getLogger(__name__)
 
@@ -99,7 +99,7 @@ class AlphaVantageConnector(BaseConnector):
         params["apikey"] = self.api_key
 
         response = self._session.get(ALPHA_VANTAGE_BASE_URL, params=params, timeout=self.timeout)
-        response.raise_for_status()
+        self._check_status(response)
         data = response.json()
 
         # Check for API errors, most specific first. A free-tier call to a
@@ -107,11 +107,11 @@ class AlphaVantageConnector(BaseConnector):
         # "Error Message"; checking Information first reported the subscription
         # notice and hid the reason the call actually failed.
         if "Error Message" in data:
-            raise ValueError(f"Alpha Vantage API error: {data['Error Message']}")
+            raise SourceRefusedError(f"Alpha Vantage API error: {data['Error Message']}")
         if "Note" in data:
-            raise ValueError(f"Alpha Vantage rate limit: {data['Note']}")
+            raise SourceRefusedError(f"Alpha Vantage rate limit: {data['Note']}")
         if "Information" in data:
-            raise ValueError(f"Alpha Vantage info: {data['Information']}")
+            raise SourceRefusedError(f"Alpha Vantage info: {data['Information']}")
 
         result: dict = data
         return result
@@ -162,10 +162,6 @@ class AlphaVantageConnector(BaseConnector):
 
     def _fetch_fundamentals(self, symbol: str) -> pd.DataFrame:
         """Fetch fundamental data for a symbol."""
-        if not self.api_key:
-            logger.warning("No API key for fundamentals, skipping %s", symbol)
-            return pd.DataFrame(columns=self.FUNDAMENTAL_COLUMNS)
-
         all_rows = []
         today = pd.Timestamp.now().date()
 
@@ -311,6 +307,10 @@ class AlphaVantageConnector(BaseConnector):
         Returns:
             DataFrame with columns matching raw.alphavantage_equities schema.
         """
+        if not self.api_key:
+            logger.warning("No Alpha Vantage API key, skipping its equities")
+            return pd.DataFrame(columns=self.EQUITY_COLUMNS)
+
         cache_key = (tuple(sorted(symbols)), start, end)
 
         if self._is_cache_valid() and self._cached_result is not None:
@@ -332,12 +332,14 @@ class AlphaVantageConnector(BaseConnector):
 
         for symbol in symbols:
             try:
-                df = self._execute_with_retry(self._fetch_daily_adjusted, symbol, start, end)
+                df = self._fetch_daily_adjusted(symbol, start, end)
                 if not df.empty:
                     all_data.append(df)
             except Exception as e:
                 logger.error("Failed to fetch Alpha Vantage data for %s: %s", symbol, e)
                 # Continue with other symbols
+            if self._gives_up(bool(all_data)):
+                break
 
         if not all_data:
             logger.warning("No equity data fetched for any symbols")
@@ -362,6 +364,10 @@ class AlphaVantageConnector(BaseConnector):
         Returns:
             DataFrame with columns matching raw.fundamentals schema.
         """
+        if not self.api_key:
+            logger.warning("No Alpha Vantage API key, skipping its fundamentals")
+            return pd.DataFrame(columns=self.FUNDAMENTAL_COLUMNS)
+
         cache_key = ("fundamentals", tuple(sorted(symbols)))
 
         if self._is_cache_valid() and self._cached_result is not None:
@@ -376,11 +382,13 @@ class AlphaVantageConnector(BaseConnector):
 
         for symbol in symbols:
             try:
-                df = self._execute_with_retry(self._fetch_fundamentals, symbol)
+                df = self._fetch_fundamentals(symbol)
                 if not df.empty:
                     all_data.append(df)
             except Exception as e:
                 logger.error("Failed to fetch fundamentals for %s: %s", symbol, e)
+            if self._gives_up(bool(all_data)):
+                break
 
         if not all_data:
             result = pd.DataFrame(columns=self.FUNDAMENTAL_COLUMNS)
