@@ -102,6 +102,7 @@ quantview/
 | `alert_thresholds.volume_spike_ratio` | Volume spike ratio | `3.0` |
 | `email_smtp.*` | SMTP configuration for alerts | See config.yaml |
 | `fred_api_key` | FRED API key for macro data | `""` |
+| `alphavantage_api_key` | Paid Alpha Vantage key for its prices and fundamentals | `""` |
 
 Environment variables override config.yaml values with prefix `QUANTVIEW_` and double underscore for nesting:
 ```bash
@@ -185,10 +186,10 @@ uv add --dev <package>
 
 ## Data Sources
 
-- **Yahoo Finance** (yfinance): Equity prices, options chains, fundamentals
-- **FRED** (fredapi): Macroeconomic time series
-- **Alpha Vantage**: Equities and fundamentals
-- **CBOE**: Option chains with Greeks
+- **Yahoo Finance** (yfinance): Equity prices, options chains, fundamentals. Needs no key.
+- **FRED** (fredapi): Macroeconomic time series. Needs a free API key (`fred_api_key`).
+- **Alpha Vantage**: Equities and fundamentals. Needs a paid API key (`alphavantage_api_key`): the adjusted daily prices and the company overviews are premium, and a free key allows only 25 requests a day. Without a key it is skipped.
+- **CBOE**: Option chains with Greeks. Needs no key, but currently refuses scripts (HTTP 403). An ingest then goes on without option chains.
 - **Custom**: Subclass `BaseConnector` to add another source
 
 ## License

@@ -32,7 +32,7 @@ email_smtp:
 # FRED API key (get from https://fred.stlouisfed.org/docs/api/api_key.html)
 fred_api_key: ""
 
-# Alpha Vantage API key (get from https://www.alphavantage.co/support/#api-key)
+# Alpha Vantage API key. The data asked for here needs a paid plan: https://www.alphavantage.co/premium/
 alphavantage_api_key: ""
 
 # Logging

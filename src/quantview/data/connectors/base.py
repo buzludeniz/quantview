@@ -8,17 +8,23 @@ from types import TracebackType
 from typing import Any, Literal, Self, TypeVar
 
 import pandas as pd
+import requests
 
 T = TypeVar("T")
 
 logger = logging.getLogger(__name__)
 
 
+class SourceRefusedError(ValueError):
+    """The source refuses the request, or would for want of a key. Asking again is no use."""
+
+
 class BaseConnector(ABC):
     """Base class for all data connectors.
 
     Provides:
-    - Exponential backoff retry (1, 2, 4, 8, 60s)
+    - Exponential backoff retry (1, 2, 4, 8, 60s), unless the source refuses
+    - A stop after several failed requests in a row
     - 60-second in-memory cache via lru_cache
     - Structured error logging
     """
@@ -36,6 +42,7 @@ class BaseConnector(ABC):
         self.cache_ttl = cache_ttl
         self._cache_timestamp: float | None = None
         self._cached_result: Any = None
+        self._failures = 0  # requests in a row that came to nothing
 
     def _is_cache_valid(self) -> bool:
         """Check if cached result is still valid."""
@@ -60,13 +67,19 @@ class BaseConnector(ABC):
             Result of func(*args, **kwargs).
 
         Raises:
+            SourceRefusedError: At once if the source refuses.
             Exception: Re-raises the last exception if all retries exhausted.
         """
         last_exception = None
+        self._failures += 1  # Back to zero below if an attempt succeeds
 
         for attempt in range(self.MAX_RETRIES):
             try:
-                return func(*args, **kwargs)
+                result = func(*args, **kwargs)
+                self._failures = 0
+                return result
+            except SourceRefusedError:
+                raise
             except Exception as e:
                 last_exception = e
                 wait_time = self.BACKOFF_BASE[attempt] if attempt < len(self.BACKOFF_BASE) else 60
@@ -93,6 +106,28 @@ class BaseConnector(ABC):
             str(last_exception),
         )
         raise last_exception
+
+    def _gives_up(self, got_data: bool) -> bool:
+        """Say if so many requests in a row failed that the source must be closed or down.
+
+        Until the first data arrives, three are enough. After that it takes nine, because one
+        symbol that the source does not know can cost three requests.
+        """
+        gives_up = self._failures >= (9 if got_data else 3)
+        if gives_up:
+            logger.error(
+                "Connector %s gives up: %d requests in a row failed",
+                self.__class__.__name__,
+                self._failures,
+            )
+        return gives_up
+
+    @staticmethod
+    def _check_status(response: requests.Response) -> None:
+        """Raise an exception for an HTTP error. A 403 is a refusal."""
+        if response.status_code == 403:
+            raise SourceRefusedError("HTTP 403 Forbidden")
+        response.raise_for_status()
 
     @abstractmethod
     def fetch(self, symbols: list[str], start: str, end: str) -> pd.DataFrame:

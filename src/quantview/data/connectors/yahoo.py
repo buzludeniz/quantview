@@ -45,10 +45,16 @@ class YahooConnector(BaseConnector):
         """Fetch data for a single symbol."""
         ticker = self._get_ticker(symbol)
 
+        # yfinance stops before its ``end``, so ask for one day more to get the end date
+        # itself. An open end stays open.
+        day_after = (
+            (pd.to_datetime(end) + pd.Timedelta(days=1)).strftime("%Y-%m-%d") if end else None
+        )
+
         # Fetch historical data with dividends and splits
         hist = ticker.history(
             start=start,
-            end=end,
+            end=day_after,
             auto_adjust=False,  # Keep raw OHLCV, get adj_close separately
             actions=True,  # Include dividends and splits
         )
@@ -87,7 +93,16 @@ class YahooConnector(BaseConnector):
         # Select and order columns
         hist = hist[self.REQUIRED_COLUMNS]
 
-        return hist
+        # yfinance keeps a day without prices if a dividend or split falls on it. The table
+        # refuses empty prices, and one such row would stop the insert for every symbol.
+        priced = hist.dropna(subset=["open", "high", "low", "close", "adj_close"])
+        if len(priced) < len(hist):
+            missing = len(hist) - len(priced)
+            logger.warning(
+                "No prices for %s on %d day(s) from %s to %s", symbol, missing, start, end
+            )
+
+        return priced
 
     def fetch(self, symbols: list[str], start: str, end: str) -> pd.DataFrame:
         """Fetch OHLCV + dividends/splits for multiple symbols.
@@ -95,7 +110,7 @@ class YahooConnector(BaseConnector):
         Args:
             symbols: List of ticker symbols (e.g., ['AAPL', 'SPY']).
             start: Start date in YYYY-MM-DD format.
-            end: End date in YYYY-MM-DD format.
+            end: End date in YYYY-MM-DD format, included. Empty for everything up to now.
 
         Returns:
             DataFrame with columns matching raw.yahoo_equities schema.

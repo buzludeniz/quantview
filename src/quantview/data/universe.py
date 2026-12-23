@@ -495,7 +495,7 @@ def detect_corporate_actions(
         SELECT date, splits, dividends
         FROM raw.yahoo_equities
         WHERE symbol = ? AND date BETWEEN ? AND ?
-        AND (splits != 1.0 OR dividends > 0)
+        AND (splits NOT IN (0.0, 1.0) OR dividends > 0)
         ORDER BY date
     """,
         [symbol, start_date, end_date],
@@ -504,7 +504,7 @@ def detect_corporate_actions(
     actions = []
     for row in rows:
         date, splits, dividends = row
-        if splits != 1.0:
+        if splits not in (0.0, 1.0):  # Yahoo's and the column default's "no split"
             actions.append(
                 {
                     "date": date,

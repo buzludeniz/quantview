@@ -369,7 +369,9 @@ class TestCoreViews:
             INSERT INTO raw.yahoo_equities (symbol, date, open, high, low, close, volume, adj_close, dividends, splits, source, ingest_ts)
             VALUES
                 ('TEST_CA', '2024-01-15', 100, 105, 99, 102, 1000000, 102, 0.0, 2.0, 'yahoo', CURRENT_TIMESTAMP),
-                ('TEST_CA', '2024-02-15', 50, 52, 49, 51, 1000000, 51, 0.50, 1.0, 'yahoo', CURRENT_TIMESTAMP)
+                ('TEST_CA', '2024-02-15', 50, 52, 49, 51, 1000000, 51, 0.50, 1.0, 'yahoo', CURRENT_TIMESTAMP),
+                -- Yahoo's way of saying "no split" is 0.0
+                ('TEST_CA', '2024-03-15', 51, 53, 50, 52, 1000000, 52, 0.0, 0.0, 'yahoo', CURRENT_TIMESTAMP)
         """)
         actions = initialized_conn.execute("""
             SELECT symbol, date, action, ratio, details
@@ -450,7 +452,9 @@ class TestUniverseFunctions:
             VALUES
                 ('TEST_CA', '2024-01-15', 100, 105, 99, 102, 1000000, 102, 0.0, 2.0, 'yahoo', CURRENT_TIMESTAMP),
                 ('TEST_CA', '2024-02-15', 50, 52, 49, 51, 1000000, 51, 0.50, 1.0, 'yahoo', CURRENT_TIMESTAMP),
-                ('TEST_CA', '2024-03-15', 51, 53, 50, 52, 1000000, 52, 0.0, 1.0, 'yahoo', CURRENT_TIMESTAMP)
+                ('TEST_CA', '2024-03-15', 51, 53, 50, 52, 1000000, 52, 0.0, 1.0, 'yahoo', CURRENT_TIMESTAMP),
+                -- Yahoo's way of saying "no split" is 0.0
+                ('TEST_CA', '2024-04-15', 52, 54, 51, 53, 1000000, 53, 0.0, 0.0, 'yahoo', CURRENT_TIMESTAMP)
         """)
         actions = detect_corporate_actions("TEST_CA", "2024-01-01", "2024-12-31", initialized_conn)
         assert len(actions) == 2

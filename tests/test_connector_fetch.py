@@ -13,6 +13,7 @@ from unittest.mock import MagicMock, patch
 
 import pandas as pd
 import pytest
+import requests
 
 from quantview.data.connectors.alphavantage import AlphaVantageConnector
 from quantview.data.connectors.cboe import CboeConnector
@@ -35,6 +36,12 @@ def _response(payload: dict) -> MagicMock:
     resp = MagicMock()
     resp.json.return_value = payload
     resp.raise_for_status.return_value = None
+    return resp
+
+
+def _forbidden() -> requests.Response:
+    resp = requests.Response()
+    resp.status_code = 403
     return resp
 
 
@@ -196,7 +203,116 @@ class TestCboeParsing:
         assert pd.isna(df.iloc[0]["bid"])
 
 
+def _flat_payload(*contracts: str) -> dict:
+    """The layout that CBOE publishes, with the same made-up numbers for every contract."""
+    numbers = {
+        "bid": 10.5,
+        "bid_size": 12.0,
+        "ask": 11.0,
+        "ask_size": 9.0,
+        "iv": 0.25,
+        "open_interest": 500.0,
+        "volume": 100.0,
+        "delta": 0.6,
+        "gamma": 0.02,
+        "vega": 0.15,
+        "theta": -0.05,
+        "rho": 0.03,
+        "theo": 10.7,
+        "last_trade_time": None,
+    }
+    return {"data": {"options": [{"option": contract, **numbers} for contract in contracts]}}
+
+
+class TestCboeFlatList:
+    """CBOE publishes a flat list, with one entry per contract that is named by its OCC symbol."""
+
+    @pytest.mark.parametrize(
+        ("underlying", "contract", "expected"),
+        [
+            # The first three are the worked examples of https://en.wikipedia.org/wiki/Option_symbol
+            ("LAMR", "LAMR150117C00052500", ("2015-01-17", 52.5, "C")),
+            ("SPX", "SPX141122P01950000", ("2014-11-22", 1950.0, "P")),
+            ("AAPL", "AAPL131101C00470000", ("2013-11-01", 470.0, "C")),
+            ("brk.b", "BRKB260116C00500000", ("2026-01-16", 500.0, "C")),
+        ],
+    )
+    def test_reads_expiry_strike_and_right_from_the_symbol(self, underlying, contract, expected):
+        df = CboeConnector()._parse_options_data(underlying, _flat_payload(contract))
+
+        assert len(df) == 1
+        row = df.iloc[0]
+        assert (str(row["expiry"]), row["strike"], row["option_right"]) == expected
+        assert row["underlying"] == underlying.upper()
+
+    def test_takes_over_the_quote_and_the_greeks(self):
+        df = CboeConnector()._parse_options_data("SPY", _flat_payload("SPY260116C00450000"))
+
+        assert list(df.columns) == CboeConnector.REQUIRED_COLUMNS
+        assert df.iloc[0].drop(["underlying", "expiry", "strike", "option_right"]).to_dict() == {
+            "bid": 10.5,
+            "ask": 11.0,
+            "mid": 10.75,
+            "iv": 0.25,
+            "delta": 0.6,
+            "gamma": 0.02,
+            "vega": 0.15,
+            "theta": -0.05,
+            "rho": 0.03,
+            "volume": 100.0,
+            "open_interest": 500.0,
+        }
+
+    def test_leaves_out_contracts_that_do_not_deliver_100_shares(self):
+        """They can repeat the expiry and strike of a normal contract, but not its price."""
+        payload = _flat_payload(
+            "AAPL131101C00470000",
+            "AAPL7131101C00470000",  # a mini option, from the same page: 10 shares
+            "AAPL1131101C00470000",  # adjusted after a corporate action
+        )
+
+        df = CboeConnector()._parse_options_data("AAPL", payload)
+
+        assert len(df) == 1
+
+
 class TestCboeFetch:
+    @patch("quantview.data.connectors.cboe.requests.Session.get")
+    def test_a_403_ends_the_fetch_with_one_log_line(self, mock_get, caplog):
+        mock_get.return_value = _forbidden()
+        caplog.set_level("INFO")
+
+        with CboeConnector() as conn:
+            df = conn.fetch(["SPY", "QQQ", "DIA"], "", "")
+
+        assert mock_get.call_count == 1
+        assert df.empty
+        assert list(df.columns) == [*CboeConnector.REQUIRED_COLUMNS, "snapshot_ts"]
+        started, *ended = caplog.messages
+        assert started == "Fetching CBOE options chains for 3 symbols"
+        assert ended == ["CBOE refused the options of SPY, skipping the others: HTTP 403 Forbidden"]
+
+    @patch("quantview.data.connectors.cboe.requests.Session.get")
+    def test_keeps_the_chains_from_before_a_403(self, mock_get):
+        mock_get.side_effect = [_response(CBOE_PAYLOAD), _forbidden()]
+
+        with CboeConnector() as conn:
+            df = conn.fetch(["SPY", "QQQ", "DIA"], "", "")
+
+        assert set(df["underlying"]) == {"SPY"}
+        assert mock_get.call_count == 2
+
+    @patch("quantview.data.connectors.cboe.requests.Session.get")
+    def test_gives_up_when_nothing_arrives(self, mock_get, no_retry_sleep):
+        """Five tries per symbol for all of them would take over two hours if they time out."""
+        mock_get.side_effect = requests.ConnectionError("down")
+
+        with CboeConnector() as conn:
+            df = conn.fetch([f"S{i}" for i in range(50)], "", "")
+
+        assert df.empty
+        assert mock_get.call_count == 3 * CboeConnector.MAX_RETRIES
+
     @patch("quantview.data.connectors.cboe.requests.Session.get")
     def test_returns_one_row_per_contract(self, mock_get):
         mock_get.return_value = _response(CBOE_PAYLOAD)
@@ -392,6 +508,18 @@ class TestYahooFetch:
 
         assert len(df) == 2
 
+    @pytest.mark.parametrize(("end", "asked_end"), [("2024-01-31", "2024-02-01"), ("", None)])
+    @patch("quantview.data.connectors.yahoo.yf.Ticker")
+    def test_includes_the_end_date(self, mock_ticker, end, asked_end):
+        """yfinance stops before its ``end``, so it has to be asked for one day more."""
+        mock_ticker.return_value.history.return_value = YAHOO_HISTORY
+
+        with YahooConnector(cache_ttl=0) as conn:
+            conn.fetch(["AAPL"], "2024-01-31", end)
+
+        asked = mock_ticker.return_value.history.call_args.kwargs
+        assert (asked["start"], asked["end"]) == ("2024-01-31", asked_end)
+
     @patch("quantview.data.connectors.yahoo.yf.Ticker")
     def test_concatenates_multiple_symbols(self, mock_ticker):
         mock_ticker.return_value.history.return_value = YAHOO_HISTORY
@@ -449,6 +577,20 @@ class TestFredFetch:
         df = conn.fetch(["DGS10"], "2024-01-01", "2024-01-05")
 
         assert df.empty
+
+    @patch("quantview.data.connectors.fred.Fred")
+    def test_leaves_out_a_day_without_a_value(self, mock_fred):
+        """FRED lists a holiday with a dot for its value, and fredapi turns that into NaN."""
+        mock_fred.return_value.get_series.return_value = pd.Series(
+            [4.5, float("nan"), 4.6],
+            index=pd.to_datetime(["2024-12-24", "2024-12-25", "2024-12-26"]),
+        )
+
+        with FredConnector(api_key="test-key") as conn:
+            df = conn.fetch(["DGS10"], "2024-12-24", "2024-12-26")
+
+        assert [str(day) for day in df["date"]] == ["2024-12-24", "2024-12-26"]
+        assert list(df["value"]) == [4.5, 4.6]
 
 
 # --------------------------------------------------------------------------
@@ -584,6 +726,129 @@ class TestAlphaVantageErrors:
 
         assert df.empty
         assert list(df.columns) == AlphaVantageConnector.EQUITY_COLUMNS
+
+
+def _av_answering(monkeypatch, answer) -> tuple[AlphaVantageConnector, list]:
+    """A connector that gets ``answer(function, symbol)`` from the web, and what it asked for."""
+    conn = AlphaVantageConnector(api_key="test-key", cache_ttl=0)
+    monkeypatch.setattr(conn, "_rate_limit", lambda: None)
+    asked = []
+
+    def get(url, params, timeout):
+        asked.append((params["function"], params["symbol"]))
+        reply = answer(params["function"], params["symbol"])
+        return _forbidden() if reply == 403 else _response(reply)
+
+    monkeypatch.setattr(conn._session, "get", get)
+    return conn, asked
+
+
+AV_REFUSALS = [
+    pytest.param({"Error Message": "the parameter apikey is invalid or missing."}, id="error"),
+    pytest.param({"Information": "This is a premium endpoint."}, id="information"),
+    pytest.param({"Note": "Our standard API rate limit is 25 requests per day."}, id="note"),
+    pytest.param(403, id="403"),
+]
+AV_REPORTS = {"OVERVIEW": AV_OVERVIEW, "INCOME_STATEMENT": AV_INCOME, "BALANCE_SHEET": AV_BALANCE}
+
+
+class TestAlphaVantageRefusals:
+    """A refusal is an answer: the same request is not made twice, and a closed source is left."""
+
+    symbols = tuple(f"S{i}" for i in range(20))
+
+    @pytest.mark.parametrize("refusal", AV_REFUSALS)
+    def test_leaves_the_prices_when_all_are_refused(self, monkeypatch, refusal):
+        conn, asked = _av_answering(monkeypatch, lambda function, symbol: refusal)
+
+        df = conn.fetch(list(self.symbols), "2024-01-01", "2024-01-31")
+
+        assert df.empty
+        assert asked == [("TIME_SERIES_DAILY_ADJUSTED", symbol) for symbol in self.symbols[:3]]
+
+    @pytest.mark.parametrize("refusal", AV_REFUSALS)
+    def test_leaves_the_fundamentals_when_all_are_refused(self, monkeypatch, refusal):
+        conn, asked = _av_answering(monkeypatch, lambda function, symbol: refusal)
+
+        df = conn.fetch_fundamentals(list(self.symbols))
+
+        assert df.empty
+        assert asked == [(function, "S0") for function in AV_REPORTS]
+
+    def test_an_unknown_symbol_does_not_cost_the_others(self, monkeypatch):
+        conn, asked = _av_answering(
+            monkeypatch,
+            lambda function, symbol: (
+                {"Error Message": "Invalid API call."} if symbol == "S0" else AV_SERIES
+            ),
+        )
+
+        df = conn.fetch(list(self.symbols), "2024-01-01", "2024-01-31")
+
+        assert set(df["symbol"]) == set(self.symbols[1:])
+        assert len(asked) == len(self.symbols)
+
+    def test_a_symbol_without_a_single_report_does_not_cost_the_others(self, monkeypatch):
+        conn, _ = _av_answering(
+            monkeypatch,
+            lambda function, symbol: (
+                {"Error Message": "Invalid API call."} if symbol == "S1" else AV_REPORTS[function]
+            ),
+        )
+
+        df = conn.fetch_fundamentals(list(self.symbols))
+
+        assert set(df["symbol"]) == set(self.symbols) - {"S1"}
+
+    def test_a_premium_report_does_not_cost_the_free_ones(self, monkeypatch):
+        """A free key gets the statements, but not the overview."""
+        conn, asked = _av_answering(
+            monkeypatch,
+            lambda function, symbol: (
+                {"Information": "This is a premium endpoint."}
+                if function == "OVERVIEW"
+                else AV_REPORTS[function]
+            ),
+        )
+
+        df = conn.fetch_fundamentals(list(self.symbols))
+
+        assert set(df["symbol"]) == set(self.symbols)
+        assert set(df["period"]) == {"annual"}
+        assert len(asked) == 3 * len(self.symbols)
+
+    def test_stops_soon_after_the_limit_of_the_day(self, monkeypatch):
+        conn, asked = _av_answering(
+            monkeypatch,
+            lambda function, symbol: (
+                AV_REPORTS[function]
+                if symbol in self.symbols[:8]
+                else {"Information": "Our standard API rate limit is 25 requests per day."}
+            ),
+        )
+
+        df = conn.fetch_fundamentals(list(self.symbols))
+
+        assert set(df["symbol"]) == set(self.symbols[:8])
+        assert len(asked) == 3 * 8 + 9
+
+    @pytest.mark.parametrize(
+        "fetch",
+        [
+            lambda conn: conn.fetch(["AAPL", "MSFT"], "2024-01-01", "2024-01-31"),
+            lambda conn: conn.fetch_fundamentals(["AAPL", "MSFT"]),
+        ],
+        ids=["prices", "fundamentals"],
+    )
+    def test_without_a_key_it_says_so_once_and_asks_nothing(self, monkeypatch, caplog, fetch):
+        conn, asked = _av_answering(monkeypatch, lambda function, symbol: {})
+        conn.api_key = None
+        caplog.set_level("INFO")
+
+        assert fetch(conn).empty
+        assert asked == []
+        assert len(caplog.messages) == 1
+        assert caplog.messages[0].startswith("No Alpha Vantage API key")
 
 
 class TestAlphaVantageDaily:

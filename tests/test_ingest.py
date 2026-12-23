@@ -1,11 +1,17 @@
 """Tests for QuantView data ingestion pipeline."""
 
 import contextlib
+import json
+from datetime import datetime, timedelta
+from types import SimpleNamespace
+from typing import ClassVar
 from unittest.mock import MagicMock, patch
+from zoneinfo import ZoneInfo
 
 import duckdb
 import pandas as pd
 import pytest
+import requests
 
 from quantview.data.ingest import (
     fetch_and_store_alphavantage_equities,
@@ -89,6 +95,97 @@ def sample_cboe_data():
             "snapshot_ts": [now, now, now, now],
         }
     )
+
+
+NEW_YORK = ZoneInfo("America/New_York")
+
+
+def _bars(index_name: str, rows: list[tuple]) -> pd.DataFrame:
+    """Lay rows out as yfinance does: New York times in the index, one column per field."""
+    columns = ["Open", "High", "Low", "Close", "Adj Close", "Volume", "Dividends", "Stock Splits"]
+    index = pd.DatetimeIndex([row[0] for row in rows], name=index_name).tz_localize(NEW_YORK)
+    return pd.DataFrame([row[1:] for row in rows], columns=columns, index=index)
+
+
+def _without_prices(bars: pd.DataFrame) -> pd.DataFrame:
+    """The bars before Yahoo has prices for them: only their dividends and splits are left."""
+    prices = ["Open", "High", "Low", "Close", "Adj Close"]
+    return bars.assign(**dict.fromkeys(prices, float("nan")), Volume=0)
+
+
+class FakeTicker:
+    """yfinance.Ticker with made-up bars and the habits the price jobs depend on.
+
+    ``end`` is exclusive, 'Adj Close' is left out unless ``auto_adjust=False`` is passed,
+    'Stock Splits' is 0.0, not 1.0, without a split, a day's dividend and split are on its
+    first 5-minute bar, and an empty bar is kept if it has one of the two.
+    """
+
+    unpriced: ClassVar[set[str]] = set()  # Symbols that Yahoo has no prices for
+
+    # A normal day, a 4-for-1 split, a dividend, and the official bar of the day below.
+    daily = _bars(
+        "Date",
+        [
+            ("2024-03-04", 100.0, 102.0, 99.0, 101.0, 100.5, 4100, 0.0, 0.0),
+            ("2024-03-05", 101.0, 103.0, 100.0, 102.0, 101.5, 4200, 0.0, 4.0),
+            ("2024-03-06", 102.0, 104.0, 101.0, 103.0, 103.0, 4300, 0.25, 0.0),
+            ("2024-03-07", 103.0, 106.25, 100.75, 102.0, 102.0, 5000, 0.5, 2.0),
+        ],
+    )
+    five_minute = _bars(
+        "Datetime",
+        [
+            ("2024-03-07 09:30", 103.0, 104.5, 102.5, 104.0, 104.0, 1000, 0.5, 2.0),
+            ("2024-03-07 09:35", 104.0, 106.0, 103.5, 105.0, 105.0, 700, 0.0, 0.0),
+            ("2024-03-07 09:40", 105.0, 105.5, 101.0, 101.5, 101.5, 900, 0.0, 0.0),
+            ("2024-03-07 09:45", 101.5, 102.0, 101.25, 101.75, 101.75, 400, 0.0, 0.0),
+        ],
+    )
+
+    def __init__(self, symbol):
+        self.symbol = symbol
+
+    def history(
+        self, period=None, interval="1d", start=None, end=None, auto_adjust=True, actions=True
+    ):
+        bars = self.five_minute if interval == "5m" else self.daily
+        if start is not None:
+            bars = bars[bars.index >= pd.Timestamp(start, tz=NEW_YORK)]
+        if end is not None:
+            bars = bars[bars.index < pd.Timestamp(end, tz=NEW_YORK)]
+        if self.symbol in self.unpriced:
+            bars = _without_prices(bars)
+        return bars.drop(columns="Adj Close") if auto_adjust else bars.copy()
+
+
+@pytest.fixture
+def price_conn(mem_conn, monkeypatch):
+    """A schema with two active symbols and made-up Yahoo bars. Every other source is silent."""
+    monkeypatch.setattr("quantview.data.connectors.yahoo.yf.Ticker", FakeTicker)
+    monkeypatch.setattr("quantview.data.ingest.get_active_symbols", lambda conn: ["AAPL", "MSFT"])
+    monkeypatch.setattr("quantview.data.ingest.process_alerts", lambda conn: {})
+    for source in ("fred_rates", "cboe_options", "alphavantage_equities", "fundamentals"):
+        monkeypatch.setattr(f"quantview.data.ingest.fetch_and_store_{source}", lambda *args: 0)
+    return mem_conn
+
+
+def _set_clock(monkeypatch, new_york_time: str) -> None:
+    """Make the ingest module believe it is that time in New York."""
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls.fromisoformat(new_york_time).replace(tzinfo=NEW_YORK)
+
+    monkeypatch.setattr("quantview.data.ingest.datetime", Clock)
+
+
+def _stored_prices(conn) -> list[tuple]:
+    return conn.execute("""
+        SELECT symbol, date::VARCHAR, open, high, low, close, adj_close, volume, dividends, splits
+        FROM raw.yahoo_equities ORDER BY symbol, date
+    """).fetchall()
 
 
 class TestInsertIdempotent:
@@ -245,6 +342,31 @@ class TestFetchAndStoreCboeOptions:
         count = mem_conn.execute("SELECT COUNT(*) FROM raw.cboe_options").fetchone()[0]
         assert count == 4
 
+    @patch("quantview.data.connectors.cboe.requests.Session.get")
+    def test_stores_the_flat_list_that_cboe_publishes(self, mock_get, mem_conn):
+        """An adjusted contract must not take the place of the normal one with the same key."""
+        numbers = {"bid": 10.5, "ask": 11.0, "volume": 100.0, "open_interest": 500.0}
+        mock_get.return_value.json.return_value = {
+            "data": {
+                "options": [
+                    {"option": "BABA2260116C00167500", **numbers, "bid": 20.0, "ask": 21.0},
+                    {"option": "BABA260116C00167500", **numbers},
+                    {"option": "BABA260116P00167500", **numbers},
+                ]
+            }
+        }
+
+        fetch_and_store_cboe_options(mem_conn, ["BABA"])
+
+        stored = mem_conn.execute("""
+            SELECT underlying, expiry::VARCHAR, strike, option_right, mid, volume, open_interest
+            FROM raw.cboe_options ORDER BY option_right
+        """).fetchall()
+        assert stored == [
+            ("BABA", "2026-01-16", 167.5, "C", 10.75, 100, 500),
+            ("BABA", "2026-01-16", 167.5, "P", 10.75, 100, 500),
+        ]
+
 
 class TestFetchAndStoreAlphaVantageEquities:
     """Test Alpha Vantage equities fetch and store."""
@@ -354,8 +476,10 @@ class TestRunDailyIngest:
         mock_fred,
         mock_yahoo,
         mem_conn,
+        monkeypatch,
     ):
         """Test daily ingest runs all steps."""
+        monkeypatch.setenv("ALPHAVANTAGE_API_KEY", "test-key")
         mock_yahoo.return_value = 100
         mock_fred.return_value = 20
         mock_cboe.return_value = 50
@@ -391,9 +515,66 @@ class TestRunDailyIngest:
         with pytest.raises(Exception, match="API Error"):
             run_daily_ingest(mem_conn, date="2024-01-15")
 
+    def test_stores_the_asked_date_once_per_symbol(self, price_conn):
+        for _ in range(2):
+            run_daily_ingest(price_conn, date="2024-03-05")
+
+            bar = ("2024-03-05", 101.0, 103.0, 100.0, 102.0, 101.5, 4200, 0.0, 4.0)
+            assert _stored_prices(price_conn) == [("AAPL", *bar), ("MSFT", *bar)]
+
+    def test_leaves_out_a_symbol_without_prices(self, price_conn, monkeypatch):
+        """The table refuses an empty price, and that must not cost the other symbols theirs."""
+        monkeypatch.setattr(FakeTicker, "unpriced", {"MSFT"})
+
+        run_daily_ingest(price_conn, date="2024-03-06")
+
+        bar = ("2024-03-06", 102.0, 104.0, 101.0, 103.0, 103.0, 4300, 0.25, 0.0)
+        assert _stored_prices(price_conn) == [("AAPL", *bar)]
+
+    @pytest.mark.parametrize(
+        ("day", "expected"),
+        [
+            ("2024-03-04", []),
+            ("2024-03-05", [("split", 4.0)]),
+            ("2024-03-06", [("dividend", 0.25)]),
+        ],
+    )
+    def test_records_a_real_corporate_action_once(self, price_conn, day, expected):
+        for _ in range(2):
+            run_daily_ingest(price_conn, date=day)
+
+            for table in ("core.corporate_actions", "core.corporate_actions_log"):
+                actions = price_conn.execute(
+                    f"SELECT action, ratio FROM {table} WHERE symbol = 'AAPL'"
+                ).fetchall()
+                assert actions == expected, table
+
+    def test_logs_every_symbol_date_and_action(self, price_conn):
+        """The look for an action that is already logged needs its symbol, its date and its kind."""
+        for _ in range(2):
+            for day in ("2024-03-05", "2024-03-06", "2024-03-07"):
+                run_daily_ingest(price_conn, date=day)
+
+        logged = price_conn.execute(
+            "SELECT symbol, CAST(date AS VARCHAR), action, ratio FROM core.corporate_actions_log "
+            "ORDER BY symbol, date, action"
+        ).fetchall()
+        actions = [
+            ("2024-03-05", "split", 4.0),
+            ("2024-03-06", "dividend", 0.25),
+            ("2024-03-07", "dividend", 0.5),
+            ("2024-03-07", "split", 2.0),
+        ]
+        assert logged == [(symbol, *action) for symbol in ("AAPL", "MSFT") for action in actions]
+
 
 class TestRunIntradayIngest:
     """Test intraday ingestion."""
+
+    # FakeTicker's 2024-03-07: the first two 5-minute bars, all four, and the official bar.
+    two_bars = ("2024-03-07", 103.0, 106.0, 102.5, 105.0, 105.0, 1700, 0.5, 2.0)
+    whole_day = ("2024-03-07", 103.0, 106.0, 101.0, 101.75, 101.75, 3000, 0.5, 2.0)
+    official = ("2024-03-07", 103.0, 106.25, 100.75, 102.0, 102.0, 5000, 0.5, 2.0)
 
     @patch("quantview.data.ingest.YahooConnector")
     @patch("quantview.data.ingest.fetch_and_store_cboe_options")
@@ -433,6 +614,178 @@ class TestRunIntradayIngest:
         mock_cboe.assert_called_once()
         mock_refresh.assert_called_once()
 
+    @pytest.mark.parametrize("time", ["09:50", "16:10"])
+    def test_stores_the_day_so_far_as_one_daily_bar(self, price_conn, monkeypatch, time):
+        """First open, highest high, lowest low, last close and the summed volume."""
+        _set_clock(monkeypatch, f"2024-03-07 {time}")
+        bars = FakeTicker.five_minute
+
+        monkeypatch.setattr(FakeTicker, "five_minute", bars[:2])
+        run_intraday_ingest(price_conn)
+        assert _stored_prices(price_conn) == [("AAPL", *self.two_bars), ("MSFT", *self.two_bars)]
+
+        monkeypatch.setattr(FakeTicker, "five_minute", bars)
+        stats = run_intraday_ingest(price_conn)
+        assert _stored_prices(price_conn) == [("AAPL", *self.whole_day), ("MSFT", *self.whole_day)]
+        assert (stats["yahoo_rows"], stats["errors"]) == (2, [])
+
+    def test_leaves_out_a_symbol_without_prices(self, price_conn, monkeypatch):
+        """The table refuses an empty price, and that must not cost the other symbols theirs."""
+        _set_clock(monkeypatch, "2024-03-07 09:50")
+        monkeypatch.setattr(FakeTicker, "unpriced", {"MSFT"})
+
+        run_intraday_ingest(price_conn)
+        assert _stored_prices(price_conn) == [("AAPL", *self.whole_day)]
+
+        monkeypatch.setattr(FakeTicker, "unpriced", {"AAPL", "MSFT"})
+        assert run_intraday_ingest(price_conn)["yahoo_rows"] == 0
+
+    def test_keeps_the_dividend_and_split_of_an_empty_first_bar(self, price_conn, monkeypatch):
+        _set_clock(monkeypatch, "2024-03-07 09:50")
+        bars = FakeTicker.five_minute
+        late_start = pd.concat([_without_prices(bars[:1]), bars[1:]])
+        monkeypatch.setattr(FakeTicker, "five_minute", late_start)
+
+        run_intraday_ingest(price_conn)
+
+        bar = ("2024-03-07", 104.0, 106.0, 101.0, 101.75, 101.75, 2000, 0.5, 2.0)
+        assert _stored_prices(price_conn) == [("AAPL", *bar), ("MSFT", *bar)]
+
+    def test_fills_in_a_missing_earlier_day(self, price_conn, monkeypatch):
+        """Until a day's first bar, Yahoo still answers with the bars of the day before."""
+        _set_clock(monkeypatch, "2024-03-08 09:30")
+
+        run_intraday_ingest(price_conn)
+
+        assert _stored_prices(price_conn) == [("AAPL", *self.whole_day), ("MSFT", *self.whole_day)]
+
+    @pytest.mark.parametrize(("last_run", "stored"), [("15:55", whole_day), ("16:00", two_bars)])
+    def test_completes_an_earlier_day_that_was_last_written_before_its_close(
+        self, price_conn, monkeypatch, last_run, stored
+    ):
+        bars = FakeTicker.five_minute
+        monkeypatch.setattr(FakeTicker, "five_minute", bars[:2])
+        _set_clock(monkeypatch, f"2024-03-07 {last_run}")
+        run_intraday_ingest(price_conn)
+
+        monkeypatch.setattr(FakeTicker, "five_minute", bars)
+        _set_clock(monkeypatch, "2024-03-08 09:30")
+        run_intraday_ingest(price_conn)
+
+        assert _stored_prices(price_conn) == [("AAPL", *stored), ("MSFT", *stored)]
+
+    def test_does_not_replace_the_official_bar_of_an_earlier_day(self, price_conn, monkeypatch):
+        """Even if the day's own runs stopped at noon: the daily job has written the row since."""
+        _set_clock(monkeypatch, "2024-03-07 12:00")
+        run_intraday_ingest(price_conn)
+        run_daily_ingest(price_conn, date="2024-03-07")
+
+        _set_clock(monkeypatch, "2024-03-08 09:30")
+        run_intraday_ingest(price_conn)
+
+        assert _stored_prices(price_conn) == [("AAPL", *self.official), ("MSFT", *self.official)]
+
+
+class FakeFred:
+    """fredapi.Fred with one made-up rate for the asked day, or NaN if FRED has none."""
+
+    without_value: ClassVar[set[str]] = set()
+
+    def __init__(self, api_key):
+        pass
+
+    def get_series(self, series_id, observation_start, observation_end):
+        rate = float("nan") if series_id in self.without_value else 4.5
+        return pd.Series({pd.Timestamp(observation_start): rate})
+
+
+class TestClosedSources:
+    """Both jobs over the whole default universe while CBOE and Alpha Vantage are closed."""
+
+    @pytest.fixture(autouse=True)
+    def sources(self, monkeypatch):
+        """Yahoo and FRED answer, the other two refuse. Count the waiting instead of doing it."""
+        self.keys = SimpleNamespace(fred_api_key="test-key", alphavantage_api_key="test-key")
+        self.answers = {"cdn.cboe.com": 403, "www.alphavantage.co": 403}
+        self.asked = []
+        self.slept = []
+
+        def get(session, url, **kwargs):
+            host = url.split("/")[2]
+            self.asked.append(host)
+            answer = self.answers[host]
+            response = requests.Response()
+            response.status_code = answer if isinstance(answer, int) else 200
+            response._content = json.dumps(answer).encode()
+            return response
+
+        monkeypatch.setattr("requests.Session.get", get)
+        monkeypatch.setattr("time.sleep", self.slept.append)
+        monkeypatch.setattr("quantview.data.connectors.yahoo.yf.Ticker", FakeTicker)
+        monkeypatch.setattr("quantview.data.connectors.fred.Fred", FakeFred)
+        monkeypatch.setattr("quantview.data.ingest.process_alerts", lambda conn: {})
+        for source in ("fred", "alphavantage"):
+            monkeypatch.setattr(
+                f"quantview.data.connectors.{source}.get_settings", lambda: self.keys
+            )
+            monkeypatch.delenv(f"{source.upper()}_API_KEY", raising=False)
+
+    @pytest.mark.parametrize(
+        "refusal",
+        [
+            {"Error Message": "the parameter apikey is invalid or missing."},
+            {"Information": "This is a premium endpoint."},
+            {"Note": "Our standard API rate limit is 25 requests per day."},
+            403,
+        ],
+        ids=["error", "information", "note", "403"],
+    )
+    def test_a_daily_run_asks_for_less_than_a_minute_of_waiting(self, mem_conn, refusal):
+        self.answers["www.alphavantage.co"] = refusal
+
+        stats = run_daily_ingest(mem_conn, date="2024-03-06")
+
+        assert stats["yahoo_rows"] == stats["symbols_processed"] > 100
+        assert sum(self.slept) < 60
+
+    def test_a_5_minute_run_does_not_wait(self, mem_conn, caplog):
+        caplog.set_level("WARNING")
+
+        stats = run_intraday_ingest(mem_conn)
+
+        assert stats["yahoo_rows"] == stats["symbols_processed"] > 100
+        assert self.asked == ["cdn.cboe.com"]
+        assert self.slept == []
+        assert len(caplog.messages) == 1
+        assert caplog.messages[0].startswith("CBOE refused the options of ")
+
+    def test_without_keys_a_daily_run_does_not_wait_and_leaves_alpha_vantage(
+        self, mem_conn, caplog
+    ):
+        self.keys.fred_api_key = self.keys.alphavantage_api_key = ""
+        caplog.set_level("INFO")
+
+        stats = run_daily_ingest(mem_conn, date="2024-03-06")
+
+        assert stats["yahoo_rows"] == stats["symbols_processed"] > 100
+        assert self.asked == ["cdn.cboe.com"]
+        assert self.slept == []
+        assert [
+            line
+            for line in caplog.messages
+            if "Alpha Vantage" in line or line.startswith("Fetching fundamentals")
+        ] == ["No Alpha Vantage API key, skipping its equities and fundamentals"]
+
+    def test_a_rate_without_a_value_does_not_stop_a_daily_run(self, mem_conn, monkeypatch):
+        """The table refuses an empty rate, and FRED has none for a holiday."""
+        monkeypatch.setattr(FakeFred, "without_value", {"DGS10"})
+
+        stats = run_daily_ingest(mem_conn, date="2024-03-06")
+
+        stored = mem_conn.execute("SELECT series_id FROM raw.fred_rates").fetchall()
+        assert ("DGS10",) not in stored
+        assert len(stored) == stats["fred_series_processed"] - 1 > 1
+
 
 class TestScheduler:
     """Test scheduler configuration."""
@@ -454,6 +807,30 @@ class TestScheduler:
         mock_scheduler_class.assert_called_once()
         call_kwargs = mock_scheduler_class.call_args.kwargs
         assert call_kwargs.get("timezone") is not None
+
+    @patch("quantview.data.ingest.BlockingScheduler")
+    def test_intraday_runs_every_five_minutes_from_the_open_to_the_close(
+        self, mock_scheduler_class
+    ):
+        run_scheduler()
+        triggers = {
+            call.kwargs["id"]: call.kwargs["trigger"]
+            for call in mock_scheduler_class.return_value.add_job.call_args_list
+            if call.args == (run_intraday_ingest,)
+        }
+
+        friday_evening = datetime(2024, 3, 1, 19, 0, tzinfo=NEW_YORK)
+        monday_open = datetime(2024, 3, 4, 9, 30, tzinfo=NEW_YORK)
+        assert triggers["intraday_5min"].get_next_fire_time(None, friday_evening) == monday_open
+
+        # All of Monday, over every intraday job: nothing early, nothing missing, nothing twice.
+        runs = []
+        for trigger in triggers.values():
+            run = trigger.get_next_fire_time(None, friday_evening)
+            while run < monday_open + timedelta(hours=12):
+                runs.append(run)
+                run = trigger.get_next_fire_time(run, run)
+        assert sorted(runs) == [monday_open + timedelta(minutes=5 * n) for n in range(79)]
 
 
 class TestIntegration:
