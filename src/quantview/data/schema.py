@@ -29,6 +29,7 @@ RAW_SCHEMA_DDL: list[str] = [
         dividends DOUBLE DEFAULT 0.0,
         splits DOUBLE DEFAULT 1.0,
         source VARCHAR NOT NULL DEFAULT 'yahoo',
+        -- Time of the last write. A row written before the close of its date is not complete.
         ingest_ts TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
         PRIMARY KEY (symbol, date)
     )

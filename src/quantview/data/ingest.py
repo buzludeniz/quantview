@@ -301,10 +301,6 @@ def insert_idempotent(
     if df.empty:
         return 0
 
-    # Register DataFrame as a temporary view
-    temp_view = f"temp_{table.replace('.', '_')}_{int(time.time() * 1000)}"
-    conn.register(temp_view, df)
-
     # Build column list
     columns = list(df.columns)
     col_str = ", ".join(columns)
@@ -313,10 +309,18 @@ def insert_idempotent(
     conflict_cols = ", ".join(conflict_columns)
     update_cols = [c for c in columns if c not in conflict_columns]
     if update_cols:
+        # An overwritten row is a newly ingested one, so its ingest_ts has to move as well. For
+        # a column the frame leaves out, EXCLUDED holds the default: the time of this write.
+        if "ingest_ts" not in columns and "ingest_ts" in conn.table(table).columns:
+            update_cols.append("ingest_ts")
         update_str = ", ".join([f"{c} = EXCLUDED.{c}" for c in update_cols])
         conflict_clause = f"ON CONFLICT ({conflict_cols}) DO UPDATE SET {update_str}"
     else:
         conflict_clause = f"ON CONFLICT ({conflict_cols}) DO NOTHING"
+
+    # Register DataFrame as a temporary view
+    temp_view = f"temp_{table.replace('.', '_')}_{int(time.time() * 1000)}"
+    conn.register(temp_view, df)
 
     query = f"""
         INSERT INTO {table} ({col_str})
@@ -777,16 +781,27 @@ def run_intraday_ingest(
                         "splits": "max",  # 0.0 on every bar but the one with the split
                     }
                 )
+                # Stamp the rows with the start of the run: the first prices are that old
+                df["ingest_ts"] = et_now
                 # Until today's first bar, and on holidays, Yahoo answers with the last session.
-                # Fill a gap with it, but keep a row that is there: the daily job stores the
-                # official bar, which the sum of 5-minute bars only comes close to.
+                # Use it to fill a gap, or to complete a day that was last written before its
+                # close. Any other row stays: the daily job stores the official bar, which the
+                # sum of 5-minute bars only comes close to.
                 finished = set(
                     conn.execute(
-                        "SELECT symbol, date FROM raw.yahoo_equities WHERE date >= ? AND date < ?",
+                        """
+                        SELECT symbol, date FROM raw.yahoo_equities
+                        WHERE date >= ? AND date < ?
+                          AND ingest_ts::TIMESTAMPTZ
+                              >= (date + INTERVAL 16 HOUR) AT TIME ZONE 'America/New_York'
+                        """,
                         [df["date"].min(), et_now.date()],
                     ).fetchall()
                 )
                 df = df[[key not in finished for key in zip(df["symbol"], df["date"], strict=True)]]
+                # yfinance keeps an empty bar if a dividend or split falls on it. Adding up skips
+                # its prices, so this leaves out only the symbols without a single price.
+                df = df.dropna(subset=["open", "high", "low", "close"])
                 stats["yahoo_rows"] = insert_idempotent(
                     conn, "raw.yahoo_equities", df, ["symbol", "date"]
                 )

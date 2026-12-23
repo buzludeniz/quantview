@@ -2,6 +2,7 @@
 
 import contextlib
 from datetime import datetime, timedelta
+from typing import ClassVar
 from unittest.mock import MagicMock, patch
 from zoneinfo import ZoneInfo
 
@@ -103,12 +104,21 @@ def _bars(index_name: str, rows: list[tuple]) -> pd.DataFrame:
     return pd.DataFrame([row[1:] for row in rows], columns=columns, index=index)
 
 
+def _without_prices(bars: pd.DataFrame) -> pd.DataFrame:
+    """The bars before Yahoo has prices for them: only their dividends and splits are left."""
+    prices = ["Open", "High", "Low", "Close", "Adj Close"]
+    return bars.assign(**dict.fromkeys(prices, float("nan")), Volume=0)
+
+
 class FakeTicker:
-    """yfinance.Ticker with made-up bars and the three habits the price jobs depend on.
+    """yfinance.Ticker with made-up bars and the habits the price jobs depend on.
 
     ``end`` is exclusive, 'Adj Close' is left out unless ``auto_adjust=False`` is passed,
-    and 'Stock Splits' is 0.0, not 1.0, on a day without a split.
+    'Stock Splits' is 0.0, not 1.0, without a split, a day's dividend and split are on its
+    first 5-minute bar, and an empty bar is kept if it has one of the two.
     """
+
+    unpriced: ClassVar[set[str]] = set()  # Symbols that Yahoo has no prices for
 
     # A normal day, a 4-for-1 split, a dividend, and the official bar of the day below.
     daily = _bars(
@@ -117,13 +127,13 @@ class FakeTicker:
             ("2024-03-04", 100.0, 102.0, 99.0, 101.0, 100.5, 4100, 0.0, 0.0),
             ("2024-03-05", 101.0, 103.0, 100.0, 102.0, 101.5, 4200, 0.0, 4.0),
             ("2024-03-06", 102.0, 104.0, 101.0, 103.0, 103.0, 4300, 0.25, 0.0),
-            ("2024-03-07", 103.0, 106.25, 100.75, 102.0, 102.0, 5000, 0.0, 0.0),
+            ("2024-03-07", 103.0, 106.25, 100.75, 102.0, 102.0, 5000, 0.5, 2.0),
         ],
     )
     five_minute = _bars(
         "Datetime",
         [
-            ("2024-03-07 09:30", 103.0, 104.5, 102.5, 104.0, 104.0, 1000, 0.0, 0.0),
+            ("2024-03-07 09:30", 103.0, 104.5, 102.5, 104.0, 104.0, 1000, 0.5, 2.0),
             ("2024-03-07 09:35", 104.0, 106.0, 103.5, 105.0, 105.0, 700, 0.0, 0.0),
             ("2024-03-07 09:40", 105.0, 105.5, 101.0, 101.5, 101.5, 900, 0.0, 0.0),
             ("2024-03-07 09:45", 101.5, 102.0, 101.25, 101.75, 101.75, 400, 0.0, 0.0),
@@ -141,6 +151,8 @@ class FakeTicker:
             bars = bars[bars.index >= pd.Timestamp(start, tz=NEW_YORK)]
         if end is not None:
             bars = bars[bars.index < pd.Timestamp(end, tz=NEW_YORK)]
+        if self.symbol in self.unpriced:
+            bars = _without_prices(bars)
         return bars.drop(columns="Adj Close") if auto_adjust else bars.copy()
 
 
@@ -168,7 +180,7 @@ def _set_clock(monkeypatch, new_york_time: str) -> None:
 
 def _stored_prices(conn) -> list[tuple]:
     return conn.execute("""
-        SELECT symbol, date::VARCHAR, open, high, low, close, adj_close, volume
+        SELECT symbol, date::VARCHAR, open, high, low, close, adj_close, volume, dividends, splits
         FROM raw.yahoo_equities ORDER BY symbol, date
     """).fetchall()
 
@@ -477,8 +489,17 @@ class TestRunDailyIngest:
         for _ in range(2):
             run_daily_ingest(price_conn, date="2024-03-05")
 
-            bar = ("2024-03-05", 101.0, 103.0, 100.0, 102.0, 101.5, 4200)
+            bar = ("2024-03-05", 101.0, 103.0, 100.0, 102.0, 101.5, 4200, 0.0, 4.0)
             assert _stored_prices(price_conn) == [("AAPL", *bar), ("MSFT", *bar)]
+
+    def test_leaves_out_a_symbol_without_prices(self, price_conn, monkeypatch):
+        """The table refuses an empty price, and that must not cost the other symbols theirs."""
+        monkeypatch.setattr(FakeTicker, "unpriced", {"MSFT"})
+
+        run_daily_ingest(price_conn, date="2024-03-06")
+
+        bar = ("2024-03-06", 102.0, 104.0, 101.0, 103.0, 103.0, 4300, 0.25, 0.0)
+        assert _stored_prices(price_conn) == [("AAPL", *bar)]
 
     @pytest.mark.parametrize(
         ("day", "expected"),
@@ -501,6 +522,11 @@ class TestRunDailyIngest:
 
 class TestRunIntradayIngest:
     """Test intraday ingestion."""
+
+    # FakeTicker's 2024-03-07: the first two 5-minute bars, all four, and the official bar.
+    two_bars = ("2024-03-07", 103.0, 106.0, 102.5, 105.0, 105.0, 1700, 0.5, 2.0)
+    whole_day = ("2024-03-07", 103.0, 106.0, 101.0, 101.75, 101.75, 3000, 0.5, 2.0)
+    official = ("2024-03-07", 103.0, 106.25, 100.75, 102.0, 102.0, 5000, 0.5, 2.0)
 
     @patch("quantview.data.ingest.YahooConnector")
     @patch("quantview.data.ingest.fetch_and_store_cboe_options")
@@ -540,33 +566,76 @@ class TestRunIntradayIngest:
         mock_cboe.assert_called_once()
         mock_refresh.assert_called_once()
 
-    def test_stores_the_day_so_far_as_one_daily_bar(self, price_conn, monkeypatch):
+    @pytest.mark.parametrize("time", ["09:50", "16:10"])
+    def test_stores_the_day_so_far_as_one_daily_bar(self, price_conn, monkeypatch, time):
         """First open, highest high, lowest low, last close and the summed volume."""
-        _set_clock(monkeypatch, "2024-03-07 09:50")
+        _set_clock(monkeypatch, f"2024-03-07 {time}")
         bars = FakeTicker.five_minute
 
         monkeypatch.setattr(FakeTicker, "five_minute", bars[:2])
         run_intraday_ingest(price_conn)
-        bar = ("2024-03-07", 103.0, 106.0, 102.5, 105.0, 105.0, 1700)
-        assert _stored_prices(price_conn) == [("AAPL", *bar), ("MSFT", *bar)]
+        assert _stored_prices(price_conn) == [("AAPL", *self.two_bars), ("MSFT", *self.two_bars)]
 
         monkeypatch.setattr(FakeTicker, "five_minute", bars)
         stats = run_intraday_ingest(price_conn)
-        bar = ("2024-03-07", 103.0, 106.0, 101.0, 101.75, 101.75, 3000)
-        assert _stored_prices(price_conn) == [("AAPL", *bar), ("MSFT", *bar)]
+        assert _stored_prices(price_conn) == [("AAPL", *self.whole_day), ("MSFT", *self.whole_day)]
         assert (stats["yahoo_rows"], stats["errors"]) == (2, [])
 
-    def test_does_not_replace_the_official_bar_of_a_finished_day(self, price_conn, monkeypatch):
+    def test_leaves_out_a_symbol_without_prices(self, price_conn, monkeypatch):
+        """The table refuses an empty price, and that must not cost the other symbols theirs."""
+        _set_clock(monkeypatch, "2024-03-07 09:50")
+        monkeypatch.setattr(FakeTicker, "unpriced", {"MSFT"})
+
+        run_intraday_ingest(price_conn)
+        assert _stored_prices(price_conn) == [("AAPL", *self.whole_day)]
+
+        monkeypatch.setattr(FakeTicker, "unpriced", {"AAPL", "MSFT"})
+        assert run_intraday_ingest(price_conn)["yahoo_rows"] == 0
+
+    def test_keeps_the_dividend_and_split_of_an_empty_first_bar(self, price_conn, monkeypatch):
+        _set_clock(monkeypatch, "2024-03-07 09:50")
+        bars = FakeTicker.five_minute
+        late_start = pd.concat([_without_prices(bars[:1]), bars[1:]])
+        monkeypatch.setattr(FakeTicker, "five_minute", late_start)
+
+        run_intraday_ingest(price_conn)
+
+        bar = ("2024-03-07", 104.0, 106.0, 101.0, 101.75, 101.75, 2000, 0.5, 2.0)
+        assert _stored_prices(price_conn) == [("AAPL", *bar), ("MSFT", *bar)]
+
+    def test_fills_in_a_missing_earlier_day(self, price_conn, monkeypatch):
         """Until a day's first bar, Yahoo still answers with the bars of the day before."""
         _set_clock(monkeypatch, "2024-03-08 09:30")
 
         run_intraday_ingest(price_conn)
-        assert [row[-1] for row in _stored_prices(price_conn)] == [3000, 3000]
 
-        run_daily_ingest(price_conn, date="2024-03-07")
-        official = ("2024-03-07", 103.0, 106.25, 100.75, 102.0, 102.0, 5000)
+        assert _stored_prices(price_conn) == [("AAPL", *self.whole_day), ("MSFT", *self.whole_day)]
+
+    @pytest.mark.parametrize(("last_run", "stored"), [("15:55", whole_day), ("16:00", two_bars)])
+    def test_completes_an_earlier_day_that_was_last_written_before_its_close(
+        self, price_conn, monkeypatch, last_run, stored
+    ):
+        bars = FakeTicker.five_minute
+        monkeypatch.setattr(FakeTicker, "five_minute", bars[:2])
+        _set_clock(monkeypatch, f"2024-03-07 {last_run}")
         run_intraday_ingest(price_conn)
-        assert _stored_prices(price_conn) == [("AAPL", *official), ("MSFT", *official)]
+
+        monkeypatch.setattr(FakeTicker, "five_minute", bars)
+        _set_clock(monkeypatch, "2024-03-08 09:30")
+        run_intraday_ingest(price_conn)
+
+        assert _stored_prices(price_conn) == [("AAPL", *stored), ("MSFT", *stored)]
+
+    def test_does_not_replace_the_official_bar_of_an_earlier_day(self, price_conn, monkeypatch):
+        """Even if the day's own runs stopped at noon: the daily job has written the row since."""
+        _set_clock(monkeypatch, "2024-03-07 12:00")
+        run_intraday_ingest(price_conn)
+        run_daily_ingest(price_conn, date="2024-03-07")
+
+        _set_clock(monkeypatch, "2024-03-08 09:30")
+        run_intraday_ingest(price_conn)
+
+        assert _stored_prices(price_conn) == [("AAPL", *self.official), ("MSFT", *self.official)]
 
 
 class TestScheduler:
