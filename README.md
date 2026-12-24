@@ -119,6 +119,8 @@ After each `daily` or `intraday` ingest QuantView evaluates the thresholds in `a
 | `price_change` | absolute close-to-close change of the latest bar is at least the threshold (%) | `price_change_pct` |
 | `volume_spike` | latest volume is at least the threshold times the mean of the previous 20 bars (needs 5+ bars) | `volume_spike_ratio` |
 
+Stock splits are taken out before closes and volumes are compared, so a 4-for-1 split is not a 75% fall. A stored day may or may not be restated for the split already; the reading with the smaller move to the next day counts.
+
 A threshold of `0` (or less) disables that check. `iv_rank_change` is accepted in the configuration but not yet evaluated, because no IV-rank series is stored.
 
 An alert fires once when the condition becomes true and not again while it stays true; it re-arms after a bar where the condition does not hold. Re-running an ingest on the same data never repeats an alert. Severity is `critical` at twice the threshold or more, otherwise `warning`. Alerts are rows in the `alerts` table (`metadata` JSON holds `bar_date`, `value`, `threshold`).

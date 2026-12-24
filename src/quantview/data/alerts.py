@@ -8,6 +8,8 @@ is disabled. Two conditions are evaluated against ``raw.yahoo_equities``:
 * ``volume_spike``: latest volume divided by the mean volume of the preceding
   ``VOLUME_WINDOW`` bars (at least ``MIN_VOLUME_HISTORY`` of them).
 
+Stock splits are taken out of both first, see ``_undo_splits``.
+
 ``iv_rank_change`` is configurable but not evaluated: no IV-rank series is
 stored by the ingest pipeline yet.
 
@@ -25,6 +27,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import smtplib
 import ssl
 from dataclasses import dataclass, field
@@ -77,6 +80,29 @@ def _volume_ratio(volume: list[float], i: int) -> float | None:
     return volume[i] / mean if mean > 0 else None
 
 
+def _undo_splits(
+    close: list[float], volume: list[float], splits: list[float]
+) -> tuple[list[float], list[float]]:
+    """Return closes and volumes counted in the shares of the latest bar.
+
+    Yahoo restates the days before a split, but a stored bar keeps the prices of the day it was
+    fetched on. So a bar from before a split may or may not be restated already. Its price tells
+    which: of the possible readings, take the one with the smallest move to the next bar. With a
+    ratio close to 1, as in a small spin-off, that can understate a real move, but not invent one.
+    """
+    close, volume = close.copy(), volume.copy()
+    ratios = [1.0]  # What the bar may still have to be divided by: nothing, or the later splits
+    for i in range(len(close) - 2, -1, -1):
+        if splits[i + 1] > 0:  # Yahoo has 0.0 on a day without a split
+            ratios.append(ratios[-1] * splits[i + 1])
+        if close[i] > 0 and close[i + 1] > 0:
+            move = close[i] / close[i + 1]
+            ratio = min(ratios, key=lambda r: abs(math.log(move / r)))
+            close[i] /= ratio
+            volume[i] *= ratio
+    return close, volume
+
+
 def evaluate_thresholds(
     conn: duckdb.DuckDBPyConnection, settings: Settings | None = None
 ) -> list[AlertCandidate]:
@@ -89,8 +115,8 @@ def evaluate_thresholds(
 
     bars = conn.execute(
         f"""
-        SELECT symbol, date, close, volume FROM (
-            SELECT symbol, date, close, volume,
+        SELECT symbol, date, close, volume, splits FROM (
+            SELECT symbol, date, close, volume, splits,
                    row_number() OVER (PARTITION BY symbol ORDER BY date DESC) AS rn
             FROM raw.yahoo_equities
         ) WHERE rn <= {VOLUME_WINDOW + 2}
@@ -102,6 +128,7 @@ def evaluate_thresholds(
     for symbol, group in bars.groupby("symbol", sort=True):
         close = [float(v) for v in group["close"]]
         volume = [float(v) for v in group["volume"]]
+        close, volume = _undo_splits(close, volume, [float(v) for v in group["splits"]])
         last = len(close) - 1
         bar_date = pd.Timestamp(group["date"].iloc[-1]).strftime("%Y-%m-%d")
 

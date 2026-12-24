@@ -101,7 +101,14 @@ def make_settings(port: int = 0, configured: bool = True, **thr) -> Settings:
     return Settings(email_smtp=smtp, alert_thresholds=thresholds)
 
 
-def add_bars(conn, symbol: str, closes: list[float], volumes: list[int], start=date(2024, 1, 1)):
+def add_bars(
+    conn,
+    symbol: str,
+    closes: list[float],
+    volumes: list[int],
+    start=date(2024, 1, 1),
+    splits: float | list[float] = 1.0,
+):
     n = len(closes)
     df = pd.DataFrame(
         {
@@ -114,7 +121,7 @@ def add_bars(conn, symbol: str, closes: list[float], volumes: list[int], start=d
             "volume": volumes,
             "adj_close": closes,
             "dividends": 0.0,
-            "splits": 1.0,
+            "splits": splits,
         }
     )
     insert_idempotent(conn, "raw.yahoo_equities", df, ["symbol", "date"])
@@ -183,6 +190,98 @@ class TestEvaluation:
     def test_zero_prior_close_is_ignored(self):
         assert al._price_change_pct([0.0, 5.0], 1) is None
         assert al._volume_ratio([0.0] * 6 + [5.0], 6) is None
+
+
+class TestSplits:
+    """A split changes the price and the share count, not the value: that is no move.
+
+    Yahoo restates the days before a split, but a stored day keeps the prices it was fetched with.
+    ``splits`` is 0.0 on a day without one, as Yahoo has it.
+    """
+
+    @staticmethod
+    def changes(conn, **thr):
+        """Every price change of the latest bar, however small, unless ``thr`` says otherwise."""
+        found = al.evaluate_thresholds(conn, make_settings(**{"price_change_pct": 1e-9, **thr}))
+        return [a.metadata["value"] for a in found if a.alert_type == "price_change"]
+
+    def test_split_day_gives_the_real_move(self, conn):
+        """Apple's 4-for-1 split of 2020-08-31."""
+        add_bars(conn, "AAPL", [499.23, 129.04], [1000, 4000], date(2020, 8, 30), [0.0, 4.0])
+        assert self.changes(conn) == [pytest.approx(3.39, abs=0.005)]
+
+    def test_split_day_alone_does_not_fire(self, conn):
+        c, v = flat(10, 400.0)
+        add_bars(conn, "AAPL", [*c, 101.0], [*v, 4000], splits=[0.0] * 10 + [4.0])
+        assert al.evaluate_thresholds(conn, make_settings()) == []
+
+    def test_reverse_split_does_not_fire(self, conn):
+        c, v = flat(10, 10.0)
+        add_bars(conn, "GE", [*c, 80.8], [*v, 125], splits=[0.0] * 10 + [0.125])
+        assert al.evaluate_thresholds(conn, make_settings()) == []
+
+    def test_small_ratio_of_a_spin_off_does_not_fire(self, conn):
+        c, v = flat(10, 104.6)
+        add_bars(conn, "IBM", [*c, 99.5], [*v, 1000], splits=[0.0] * 10 + [1.046])
+        assert al.evaluate_thresholds(conn, make_settings()) == []
+
+    def test_day_before_is_already_restated(self, conn):
+        """Three days that each rose 1%. Only the first still has its price from before the split."""
+        add_bars(conn, "AAPL", [505.0, 127.51, 128.79], [1000, 4000, 4000], splits=[0.0, 0.0, 4.0])
+        assert al.evaluate_thresholds(conn, make_settings()) == []
+        # Rounded to cents the rises are 0.998% and 1.004%, so a threshold of 1% is new today.
+        assert self.changes(conn, price_change_pct=1.0) == [pytest.approx(1.004, abs=0.0005)]
+
+    @pytest.mark.parametrize("day_before", [505.0, 126.25])
+    @pytest.mark.parametrize("today", [133.0, 119.0])
+    def test_real_move_on_a_split_day_fires(self, conn, day_before, today):
+        """Also if the day before is restated and the one before that is not."""
+        closes = [500.0, day_before, today]
+        add_bars(conn, "AAPL", closes, [1000] * 3, splits=[0.0, 0.0, 4.0])
+        assert self.changes(conn, price_change_pct=2.0) == [
+            pytest.approx((today / 126.25 - 1.0) * 100.0)
+        ]
+
+    def test_real_move_on_the_day_after_a_split_fires(self, conn):
+        """The split day itself was no breach, so it must not keep the next day's alert back."""
+        add_bars(conn, "AAPL", [400.0, 101.0, 106.05], [1000] * 3, splits=[0.0, 4.0, 0.0])
+        assert self.changes(conn, price_change_pct=2.0) == [pytest.approx(5.0)]
+
+    def test_volume_is_compared_in_the_same_shares(self, conn):
+        """Nine days of 1000 old shares and one restated day of 4000 new ones are all the same."""
+        closes, splits = [400.0] * 9 + [100.0, 100.0], [0.0] * 10 + [4.0]
+        add_bars(conn, "AAPL", closes, [1000] * 9 + [4000, 16000], splits=splits)
+        (a,) = al.evaluate_thresholds(conn, make_settings())
+        assert a.alert_type == "volume_spike"
+        assert a.metadata["value"] == pytest.approx(4.0)
+
+    def test_volume_spike_on_a_reverse_split_day_fires(self, conn):
+        c, v = flat(10, 10.0)
+        add_bars(conn, "GE", [*c, 80.0], [*v, 500], splits=[0.0] * 10 + [0.125])
+        (a,) = al.evaluate_thresholds(conn, make_settings())
+        assert a.alert_type == "volume_spike"
+        assert a.metadata["value"] == pytest.approx(4.0)
+
+    def test_two_splits_close_together(self, conn):
+        """Days from before both, from between the two (one restated for the first), and after."""
+        closes = [600.0] * 5 + [300.0, 300.0, 300.0, 100.0]
+        volumes = [1000] * 5 + [2000, 2000, 2000, 24000]
+        add_bars(conn, "X", closes, volumes, splits=[0.0] * 6 + [2.0, 0.0, 3.0])
+        (a,) = al.evaluate_thresholds(conn, make_settings())
+        assert a.alert_type == "volume_spike"
+        assert a.metadata["value"] == pytest.approx(4.0)
+
+    @pytest.mark.parametrize("no_split", [0.0, 1.0, None])
+    def test_days_without_a_split_are_compared_as_stored(self, conn, no_split):
+        """Even a fall that looks like a 2-for-1 split."""
+        c, v = flat()
+        add_bars(conn, "AAPL", [*c, 50.0], [*v, 4000], splits=[no_split] * 11)
+        found = al.evaluate_thresholds(conn, make_settings())
+        assert [a.metadata["value"] for a in found] == [-50.0, 4.0]
+
+    def test_zero_close_before_a_split_is_ignored(self, conn):
+        add_bars(conn, "AAPL", [400.0, 0.0, 100.0], [1000] * 3, splits=[0.0, 0.0, 4.0])
+        assert al.evaluate_thresholds(conn, make_settings()) == []
 
 
 class TestPersistence:
