@@ -9,7 +9,13 @@ rows. These tests drive the HTTP session with fakes, so nothing touches network.
 
 from __future__ import annotations
 
+import json
+import threading
+import traceback
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from io import BytesIO
 from unittest.mock import MagicMock, patch
+from urllib.error import HTTPError
 
 import pandas as pd
 import pytest
@@ -50,6 +56,59 @@ def _session_returning(payload: dict) -> MagicMock:
     session = MagicMock()
     session.get.return_value = _response(payload)
     return session
+
+
+# --------------------------------------------------------------------------
+# All connectors
+# --------------------------------------------------------------------------
+
+
+class TestConnectorUsedTwice:
+    """The failed requests of one fetch must not count in the next one."""
+
+    dates = ("2024-01-01", "2024-01-31")
+
+    @pytest.mark.parametrize(
+        ("connector", "request_method", "fetch", "arguments"),
+        [
+            (YahooConnector, "_fetch_single", "fetch", dates),
+            (FredConnector, "_fetch_series", "fetch", dates),
+            (CboeConnector, "_fetch_options_chain", "fetch", dates),
+            (AlphaVantageConnector, "_make_request", "fetch", dates),
+            (AlphaVantageConnector, "_make_request", "fetch_fundamentals", ()),
+        ],
+    )
+    def test_every_fetch_counts_from_zero(
+        self, monkeypatch, no_retry_sleep, connector, request_method, fetch, arguments
+    ):
+        monkeypatch.setattr(connector, request_method, MagicMock(side_effect=OSError("down")))
+        conn = connector(cache_ttl=0)
+        conn.api_key = "test-key"
+
+        counts = []
+        for _ in range(2):
+            getattr(conn, fetch)(["AAPL"], *arguments)
+            counts.append(conn._failures)
+
+        assert counts[0] == counts[1] > 0
+
+    @pytest.mark.parametrize(
+        ("connector", "request_method"),
+        [(CboeConnector, "_fetch_options_chain"), (AlphaVantageConnector, "_make_request")],
+    )
+    def test_two_failures_do_not_shorten_the_next_fetch(
+        self, monkeypatch, no_retry_sleep, connector, request_method
+    ):
+        """Three failures in a row end a fetch. Two and two in separate ones do not."""
+        request = MagicMock(side_effect=OSError("down"))
+        monkeypatch.setattr(connector, request_method, request)
+        conn = connector(cache_ttl=0)
+        conn.api_key = "test-key"
+
+        for symbols in (["AAPL", "MSFT"], ["SPY", "QQQ"]):
+            conn.fetch(symbols, *self.dates)
+
+        assert request.call_count == 4 * connector.MAX_RETRIES
 
 
 # --------------------------------------------------------------------------
@@ -592,6 +651,37 @@ class TestFredFetch:
         assert [str(day) for day in df["date"]] == ["2024-12-24", "2024-12-26"]
         assert list(df["value"]) == [4.5, 4.6]
 
+    @pytest.mark.parametrize(
+        ("message", "tries"),
+        [
+            ("Bad Request.  The value for variable api_key is not registered.", 1),
+            (
+                "Bad Request.  The value for variable api_key is not a 32 character "
+                "alpha-numeric lower-cased string.",
+                1,
+            ),
+            ("Internal Server Error", FredConnector.MAX_RETRIES),
+        ],
+        ids=["unregistered", "malformed", "other"],
+    )
+    @patch("fredapi.fred.urlopen")
+    def test_asks_only_once_if_the_key_is_refused(
+        self, mock_urlopen, no_retry_sleep, message, tries
+    ):
+        """fredapi raises the same ValueError for every error, with FRED's message in it."""
+
+        def refuse(url):
+            body = f'<?xml version="1.0" encoding="utf-8" ?><error code="400" message="{message}"/>'
+            raise HTTPError(url, 400, "Bad Request", None, BytesIO(body.encode()))
+
+        mock_urlopen.side_effect = refuse
+
+        with FredConnector(api_key="test-key") as conn:
+            df = conn.fetch(["DGS2", "DGS10"], "2024-01-01", "2024-01-05")
+
+        assert df.empty
+        assert mock_urlopen.call_count == 2 * tries
+
 
 # --------------------------------------------------------------------------
 # Alpha Vantage
@@ -849,6 +939,77 @@ class TestAlphaVantageRefusals:
         assert asked == []
         assert len(caplog.messages) == 1
         assert caplog.messages[0].startswith("No Alpha Vantage API key")
+
+
+class TestAlphaVantageKey:
+    """The key is part of every URL, and Alpha Vantage names it in the answer about its limit."""
+
+    key = "MADEUPKEY0123456"
+
+    @pytest.fixture
+    def server(self, monkeypatch):
+        """Alpha Vantage on this machine, so that requests and urllib3 write their own messages."""
+        test = self
+        test.asked = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                test.asked.append(self.path)
+                status, answer = test.answer
+                self.send_response(status)
+                self.end_headers()
+                self.wfile.write(json.dumps(answer).encode())
+
+            def log_message(self, *args):
+                pass
+
+        with HTTPServer(("127.0.0.1", 0), Handler) as server:
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+            monkeypatch.setattr(
+                "quantview.data.connectors.alphavantage.ALPHA_VANTAGE_BASE_URL",
+                f"http://127.0.0.1:{server.server_port}/query",
+            )
+            yield server
+            server.shutdown()
+
+    @pytest.mark.parametrize(
+        ("answer", "reason"),
+        [
+            ((500, {}), "500 Server Error"),
+            ((403, {}), "HTTP 403 Forbidden"),
+            (
+                (
+                    200,
+                    {"Information": f"We have detected your API key as {key} and our limit is 25."},
+                ),
+                "and our limit is 25.",
+            ),
+            (None, "Connection refused"),
+        ],
+        ids=["500", "403", "limit", "no connection"],
+    )
+    def test_a_failed_request_keeps_the_key_out_of_the_log(
+        self, server, no_retry_sleep, caplog, answer, reason
+    ):
+        """At DEBUG too, where urllib3 logs every URL. The log file gets what caplog gets."""
+        self.answer = answer
+        if answer is None:
+            server.shutdown()
+            server.server_close()
+        caplog.set_level("DEBUG")
+
+        with AlphaVantageConnector(api_key=self.key, cache_ttl=0) as conn:
+            conn.fetch(["AAPL"], "2024-01-01", "2024-01-31")
+            conn.fetch_fundamentals(["AAPL"])
+            with pytest.raises((requests.RequestException, ValueError)) as failure:
+                conn._make_request({"function": "OVERVIEW", "symbol": "AAPL"})
+
+        assert all(f"apikey={self.key}" in path for path in self.asked)
+        assert bool(self.asked) == (answer is not None)
+        assert reason in caplog.text
+        assert self.key not in caplog.text
+        assert self.key not in "".join(traceback.format_exception(failure.value))
 
 
 class TestAlphaVantageDaily:

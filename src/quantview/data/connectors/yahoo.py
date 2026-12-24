@@ -130,6 +130,7 @@ class YahooConnector(BaseConnector):
         )
 
         all_data = []
+        self._failures = 0
 
         for symbol in symbols:
             try:

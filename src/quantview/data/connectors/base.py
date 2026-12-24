@@ -42,7 +42,7 @@ class BaseConnector(ABC):
         self.cache_ttl = cache_ttl
         self._cache_timestamp: float | None = None
         self._cached_result: Any = None
-        self._failures = 0  # requests in a row that came to nothing
+        self._failures = 0  # requests in a row that came to nothing, in one fetch
 
     def _is_cache_valid(self) -> bool:
         """Check if cached result is still valid."""

@@ -69,11 +69,17 @@ class FredConnector(BaseConnector):
         fred = self._get_fred()
 
         # Fetch series data. A day without a value, such as a holiday, comes as NaN.
-        data = fred.get_series(
-            series_id,
-            observation_start=start,
-            observation_end=end,
-        ).dropna()
+        try:
+            data = fred.get_series(
+                series_id,
+                observation_start=start,
+                observation_end=end,
+            ).dropna()
+        except ValueError as e:
+            # fredapi hands on FRED's message, and that names api_key if the key is at fault
+            if "api_key" in str(e):
+                raise SourceRefusedError(str(e)) from e
+            raise
 
         if data.empty:
             logger.warning(
@@ -117,6 +123,7 @@ class FredConnector(BaseConnector):
         logger.info("Fetching FRED data for %d series from %s to %s", len(symbols), start, end)
 
         all_data = []
+        self._failures = 0
 
         for series_id in symbols:
             try:
