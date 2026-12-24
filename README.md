@@ -119,7 +119,7 @@ After each `daily` or `intraday` ingest QuantView evaluates the thresholds in `a
 | `price_change` | absolute close-to-close change of the latest bar is at least the threshold (%) | `price_change_pct` |
 | `volume_spike` | latest volume is at least the threshold times the mean of the previous 20 bars (needs 5+ bars) | `volume_spike_ratio` |
 
-Stock splits are taken out before closes and volumes are compared, so a 4-for-1 split is not a 75% fall. A stored day may or may not be restated for the split already; the reading with the smaller move to the next day counts.
+Stock splits are taken out before closes and volumes are compared, so a 4-for-1 split is not a 75% fall. Yahoo restates the earlier days after a split, so the `daily` job also fetches the 40 days before its date again, and a bar that was last stored before the split day is converted. Only if Yahoo restates too late can a split with a small ratio, such as 1.05, still look like a move.
 
 A threshold of `0` (or less) disables that check. `iv_rank_change` is accepted in the configuration but not yet evaluated, because no IV-rank series is stored.
 
