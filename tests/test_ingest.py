@@ -181,11 +181,13 @@ def _set_clock(monkeypatch, new_york_time: str) -> None:
     monkeypatch.setattr("quantview.data.ingest.datetime", Clock)
 
 
-def _stored_prices(conn) -> list[tuple]:
-    return conn.execute("""
+def _stored_prices(conn, day: str | None = None) -> list[tuple]:
+    """Every stored bar, or those of one day."""
+    rows = conn.execute("""
         SELECT symbol, date::VARCHAR, open, high, low, close, adj_close, volume, dividends, splits
         FROM raw.yahoo_equities ORDER BY symbol, date
     """).fetchall()
+    return [row for row in rows if day in (None, row[1])]
 
 
 class TestInsertIdempotent:
@@ -499,7 +501,9 @@ class TestRunDailyIngest:
         assert stats["duration_seconds"] >= 0
         assert len(stats["errors"]) == 0
 
+        # The 40 days before are fetched again: after a split Yahoo restates them
         mock_yahoo.assert_called_once()
+        assert mock_yahoo.call_args.args[2:] == ("2023-12-06", "2024-01-15")
         mock_fred.assert_called_once()
         mock_cboe.assert_called_once()
         mock_av.assert_called_once()
@@ -515,12 +519,16 @@ class TestRunDailyIngest:
         with pytest.raises(Exception, match="API Error"):
             run_daily_ingest(mem_conn, date="2024-01-15")
 
-    def test_stores_the_asked_date_once_per_symbol(self, price_conn):
+    def test_stores_the_asked_date_and_the_days_before_it_once_per_symbol(self, price_conn):
         for _ in range(2):
             run_daily_ingest(price_conn, date="2024-03-05")
 
-            bar = ("2024-03-05", 101.0, 103.0, 100.0, 102.0, 101.5, 4200, 0.0, 4.0)
-            assert _stored_prices(price_conn) == [("AAPL", *bar), ("MSFT", *bar)]
+            bars = [
+                ("2024-03-04", 100.0, 102.0, 99.0, 101.0, 100.5, 4100, 0.0, 0.0),
+                ("2024-03-05", 101.0, 103.0, 100.0, 102.0, 101.5, 4200, 0.0, 4.0),
+            ]
+            stored = [(symbol, *bar) for symbol in ("AAPL", "MSFT") for bar in bars]
+            assert _stored_prices(price_conn) == stored
 
     def test_leaves_out_a_symbol_without_prices(self, price_conn, monkeypatch):
         """The table refuses an empty price, and that must not cost the other symbols theirs."""
@@ -529,14 +537,15 @@ class TestRunDailyIngest:
         run_daily_ingest(price_conn, date="2024-03-06")
 
         bar = ("2024-03-06", 102.0, 104.0, 101.0, 103.0, 103.0, 4300, 0.25, 0.0)
-        assert _stored_prices(price_conn) == [("AAPL", *bar)]
+        assert _stored_prices(price_conn, "2024-03-06") == [("AAPL", *bar)]
+        assert {row[0] for row in _stored_prices(price_conn)} == {"AAPL"}
 
     @pytest.mark.parametrize(
         ("day", "expected"),
         [
             ("2024-03-04", []),
             ("2024-03-05", [("split", 4.0)]),
-            ("2024-03-06", [("dividend", 0.25)]),
+            ("2024-03-06", [("split", 4.0), ("dividend", 0.25)]),
         ],
     )
     def test_records_a_real_corporate_action_once(self, price_conn, day, expected):
@@ -545,7 +554,7 @@ class TestRunDailyIngest:
 
             for table in ("core.corporate_actions", "core.corporate_actions_log"):
                 actions = price_conn.execute(
-                    f"SELECT action, ratio FROM {table} WHERE symbol = 'AAPL'"
+                    f"SELECT action, ratio FROM {table} WHERE symbol = 'AAPL' ORDER BY date"
                 ).fetchall()
                 assert actions == expected, table
 
@@ -651,15 +660,25 @@ class TestRunIntradayIngest:
         bar = ("2024-03-07", 104.0, 106.0, 101.0, 101.75, 101.75, 2000, 0.5, 2.0)
         assert _stored_prices(price_conn) == [("AAPL", *bar), ("MSFT", *bar)]
 
-    def test_fills_in_a_missing_earlier_day(self, price_conn, monkeypatch):
-        """Until a day's first bar, Yahoo still answers with the bars of the day before."""
+    @pytest.mark.parametrize(("daily_bars", "stored"), [(4, official), (3, whole_day)])
+    def test_fills_in_a_missing_earlier_day(self, price_conn, monkeypatch, daily_bars, stored):
+        """Until a day's first bar, Yahoo still answers with the bars of the day before.
+
+        The official bar is stored then, or the 5-minute bars if Yahoo does not have it yet. The
+        days before it are fetched as well: Yahoo may just have restated them all for a split.
+        """
         _set_clock(monkeypatch, "2024-03-08 09:30")
+        monkeypatch.setattr(FakeTicker, "daily", FakeTicker.daily[:daily_bars])
 
-        run_intraday_ingest(price_conn)
+        stats = run_intraday_ingest(price_conn)
 
-        assert _stored_prices(price_conn) == [("AAPL", *self.whole_day), ("MSFT", *self.whole_day)]
+        last_day = _stored_prices(price_conn, "2024-03-07")
+        assert last_day == [("AAPL", *stored), ("MSFT", *stored)]
+        days = ["2024-03-04", "2024-03-05", "2024-03-06", "2024-03-07"]
+        assert [row[1] for row in _stored_prices(price_conn)] == days * 2
+        assert (stats["yahoo_rows"], stats["errors"]) == (2 + 2 * daily_bars, [])
 
-    @pytest.mark.parametrize(("last_run", "stored"), [("15:55", whole_day), ("16:00", two_bars)])
+    @pytest.mark.parametrize(("last_run", "stored"), [("15:55", official), ("16:00", two_bars)])
     def test_completes_an_earlier_day_that_was_last_written_before_its_close(
         self, price_conn, monkeypatch, last_run, stored
     ):
@@ -672,7 +691,8 @@ class TestRunIntradayIngest:
         _set_clock(monkeypatch, "2024-03-08 09:30")
         run_intraday_ingest(price_conn)
 
-        assert _stored_prices(price_conn) == [("AAPL", *stored), ("MSFT", *stored)]
+        last_day = _stored_prices(price_conn, "2024-03-07")
+        assert last_day == [("AAPL", *stored), ("MSFT", *stored)]
 
     def test_does_not_replace_the_official_bar_of_an_earlier_day(self, price_conn, monkeypatch):
         """Even if the day's own runs stopped at noon: the daily job has written the row since."""
@@ -681,9 +701,10 @@ class TestRunIntradayIngest:
         run_daily_ingest(price_conn, date="2024-03-07")
 
         _set_clock(monkeypatch, "2024-03-08 09:30")
-        run_intraday_ingest(price_conn)
+        assert run_intraday_ingest(price_conn)["yahoo_rows"] == 0
 
-        assert _stored_prices(price_conn) == [("AAPL", *self.official), ("MSFT", *self.official)]
+        last_day = _stored_prices(price_conn, "2024-03-07")
+        assert last_day == [("AAPL", *self.official), ("MSFT", *self.official)]
 
 
 class FakeFred:
@@ -745,7 +766,7 @@ class TestClosedSources:
 
         stats = run_daily_ingest(mem_conn, date="2024-03-06")
 
-        assert stats["yahoo_rows"] == stats["symbols_processed"] > 100
+        assert stats["yahoo_rows"] == 3 * stats["symbols_processed"] > 300
         assert sum(self.slept) < 60
 
     def test_a_5_minute_run_does_not_wait(self, mem_conn, caplog):
@@ -753,7 +774,8 @@ class TestClosedSources:
 
         stats = run_intraday_ingest(mem_conn)
 
-        assert stats["yahoo_rows"] == stats["symbols_processed"] > 100
+        # One bar of an earlier day for every symbol, and then the four daily ones up to it
+        assert stats["yahoo_rows"] == 5 * stats["symbols_processed"] > 500
         assert self.asked == ["cdn.cboe.com"]
         assert self.slept == []
         assert len(caplog.messages) == 1
@@ -767,7 +789,7 @@ class TestClosedSources:
 
         stats = run_daily_ingest(mem_conn, date="2024-03-06")
 
-        assert stats["yahoo_rows"] == stats["symbols_processed"] > 100
+        assert stats["yahoo_rows"] == 3 * stats["symbols_processed"] > 300
         assert self.asked == ["cdn.cboe.com"]
         assert self.slept == []
         assert [

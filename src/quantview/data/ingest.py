@@ -46,6 +46,15 @@ logger = logging.getLogger(__name__)
 # Eastern Time zone
 ET_TZ = pytz.timezone("US/Eastern")
 
+# A day's prices are fetched together with those of this many days before it. After a split Yahoo
+# restates all of them, and the alerts compare the last 22 bars, which are 35 days at most.
+HISTORY_DAYS = 40
+
+
+def _history_start(day: str) -> str:
+    """Return the first date to fetch for prices up to ``day`` that are all in the same shares."""
+    return str((pd.Timestamp(day) - pd.Timedelta(days=HISTORY_DAYS)).date())
+
 
 def _count(conn: duckdb.DuckDBPyConnection, query: str) -> int:
     """Run a single-row COUNT query and return the integer it produced.
@@ -590,7 +599,9 @@ def run_daily_ingest(
 ) -> dict:
     """Run daily EOD ingestion for all universe symbols.
 
-    Fetches EOD data from all connectors for the given date (defaults to yesterday).
+    Fetches EOD data from all connectors for the given date (defaults to yesterday). The Yahoo
+    prices of the ``HISTORY_DAYS`` before it are fetched again with it, in one request per symbol,
+    so that they are all counted in the same shares after a split.
 
     Args:
         conn: Optional database connection.
@@ -608,6 +619,7 @@ def run_daily_ingest(
         target_date = (et_now - timedelta(days=1)).strftime("%Y-%m-%d")
     else:
         target_date = date
+    history_start = _history_start(target_date)
 
     logger.info(f"Starting daily EOD ingestion for {target_date}")
     start_time = time.time()
@@ -639,7 +651,7 @@ def run_daily_ingest(
     try:
         # Fetch Yahoo equities (EOD)
         stats["yahoo_rows"] = fetch_and_store_yahoo_equities(
-            conn, equity_symbols, target_date, target_date
+            conn, equity_symbols, history_start, target_date
         )
 
         # Fetch FRED rates
@@ -667,7 +679,7 @@ def run_daily_ingest(
 
         # Process corporate actions
         stats["corporate_actions"] = process_corporate_actions(
-            conn, equity_symbols, target_date, target_date
+            conn, equity_symbols, history_start, target_date
         )
 
         # Refresh materialized views
@@ -807,6 +819,12 @@ def run_intraday_ingest(
                 stats["yahoo_rows"] = insert_idempotent(
                     conn, "raw.yahoo_equities", df, ["symbol", "date"]
                 )
+                # Yahoo may have restated such an earlier day for a split of today. The days
+                # before it are then still in the old shares, so fetch the daily bars of them all.
+                for day, bars in df[df["date"] < et_now.date()].groupby("date"):
+                    stats["yahoo_rows"] += fetch_and_store_yahoo_equities(
+                        conn, list(bars["symbol"]), _history_start(str(day)), str(day)
+                    )
             else:
                 logger.warning("No 'date' column in intraday data after concat")
                 stats["yahoo_rows"] = 0
