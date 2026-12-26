@@ -868,7 +868,10 @@ def yield_curve_carry_roll(
     height: int = 500,
 ) -> go.Figure:
     """
-    Create carry and roll-down heatmap/bar chart.
+    Create carry and roll-down bar chart.
+
+    The bars are differences between two yields: forward minus spot for the carry,
+    and the fall in yield as the bond ages by the horizon for the roll-down.
 
     Args:
         tenors: Tenor points in years.
@@ -894,7 +897,7 @@ def yield_curve_carry_roll(
             y=carry * 100,
             name="Carry",
             marker_color=THEME.primary_color,
-            hovertemplate="Tenor: %{x:.2f}Y<br>Carry: %{y:.2f}%<extra></extra>",
+            hovertemplate="Tenor: %{x:.2f}Y<br>Carry: %{y:.2f} pp<extra></extra>",
         )
     )
     fig.add_trace(
@@ -903,7 +906,7 @@ def yield_curve_carry_roll(
             y=roll_down * 100,
             name="Roll-Down",
             marker_color=THEME.secondary_color,
-            hovertemplate="Tenor: %{x:.2f}Y<br>Roll-Down: %{y:.2f}%<extra></extra>",
+            hovertemplate="Tenor: %{x:.2f}Y<br>Roll-Down: %{y:.2f} pp<extra></extra>",
         )
     )
     fig.add_trace(
@@ -914,14 +917,14 @@ def yield_curve_carry_roll(
             name="Total Carry+Roll",
             line={"color": THEME.warning_color, "width": 3},
             marker={"size": 8, "symbol": "star"},
-            hovertemplate="Tenor: %{x:.2f}Y<br>Total: %{y:.2f}%<extra></extra>",
+            hovertemplate="Tenor: %{x:.2f}Y<br>Total: %{y:.2f} pp<extra></extra>",
         )
     )
 
     fig.update_layout(
         title=f"{title} (Horizon: {horizon}Y)",
         xaxis_title="Tenor (Years)",
-        yaxis_title="Annualized Return (%)",
+        yaxis_title="Yield Difference (Percentage Points)",
         barmode="relative",
         height=height,
         hovermode="x unified",
@@ -1010,10 +1013,10 @@ def carry_rolldown_heatmap(
                 colorscale=colorscale,
                 zmin=z_range[0],
                 zmax=z_range[1],
-                colorbar={"title": "Carry (%)", "thickness": 15, "len": 0.7}
+                colorbar={"title": "Carry (pp)", "thickness": 15, "len": 0.7}
                 if col == n_subplots
                 else None,
-                hovertemplate="Tenor: %{x:.2f}Y<br>Horizon: %{y:.2f}Y<br>Carry: %{z:.2f}%<extra></extra>",
+                hovertemplate="Tenor: %{x:.2f}Y<br>Horizon: %{y:.2f}Y<br>Carry: %{z:.2f} pp<extra></extra>",
                 name="Carry",
             ),
             row=1,
@@ -1030,10 +1033,10 @@ def carry_rolldown_heatmap(
                 colorscale=colorscale,
                 zmin=z_range[0],
                 zmax=z_range[1],
-                colorbar={"title": "Roll-Down (%)", "thickness": 15, "len": 0.7}
+                colorbar={"title": "Roll-Down (pp)", "thickness": 15, "len": 0.7}
                 if col == n_subplots
                 else None,
-                hovertemplate="Tenor: %{x:.2f}Y<br>Horizon: %{y:.2f}Y<br>Roll-Down: %{z:.2f}%<extra></extra>",
+                hovertemplate="Tenor: %{x:.2f}Y<br>Horizon: %{y:.2f}Y<br>Roll-Down: %{z:.2f} pp<extra></extra>",
                 name="Roll-Down",
             ),
             row=1,
@@ -1050,8 +1053,8 @@ def carry_rolldown_heatmap(
                 colorscale=colorscale,
                 zmin=z_range[0],
                 zmax=z_range[1],
-                colorbar={"title": "Total (%)", "thickness": 15, "len": 0.7},
-                hovertemplate="Tenor: %{x:.2f}Y<br>Horizon: %{y:.2f}Y<br>Total: %{z:.2f}%<extra></extra>",
+                colorbar={"title": "Total (pp)", "thickness": 15, "len": 0.7},
+                hovertemplate="Tenor: %{x:.2f}Y<br>Horizon: %{y:.2f}Y<br>Total: %{z:.2f} pp<extra></extra>",
                 name="Total Carry+Roll",
             ),
             row=1,
@@ -1378,7 +1381,7 @@ def term_structure_chart(
     if VolSurface is None:
         raise ImportError("black_scholes package required for term_structure_chart")
 
-    from scipy.stats import norm
+    from quantview.analytics.surface import delta_strikes
 
     if not surfaces:
         raise ValueError("No surfaces provided")
@@ -1411,17 +1414,8 @@ def term_structure_chart(
             put_wing.append(jw["put_wing_slope"])
             call_wing.append(jw["call_wing_slope"])
 
-            # 25-delta skew and curvature
-            d1_call = norm.ppf(delta)
-            d1_put = norm.ppf(1 - delta)
-
-            sigma_atm = atm_iv
-            sqrt_T = np.sqrt(T)
-
-            # d1 gives ln(F/K); the smile is quoted in k = ln(K/F), its negative.
-            k_call = 0.5 * sigma_atm**2 * T - d1_call * sigma_atm * sqrt_T
-            k_put = 0.5 * sigma_atm**2 * T - d1_put * sigma_atm * sqrt_T
-
+            # 25-delta skew and curvature, NaN (a gap) if a strike is not found
+            k_put, k_call = delta_strikes(fit.curve, delta, T)
             iv_call_25d = fit.curve.implied_volatility(k_call, T)
             iv_put_25d = fit.curve.implied_volatility(k_put, T)
 
@@ -1526,14 +1520,15 @@ def term_structure_chart(
 
     fig.update_layout(
         title=title,
-        xaxis_title="Time to Expiry (Years)",
         height=height,
         showlegend=False,
         hovermode="x unified",
     )
 
     _apply_theme(fig)
-    fig.update_xaxes(gridcolor=THEME.grid_color, row=n_rows, col=1)
+    fig.update_xaxes(
+        title_text="Time to Expiry (Years)", gridcolor=THEME.grid_color, row=n_rows, col=1
+    )
 
     return fig
 

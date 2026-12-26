@@ -478,6 +478,60 @@ def test_roll_down_is_what_a_bond_earns_by_ageing(roll_down, slope):
     np.testing.assert_allclose(spot[1:] + (tenors[1:] - 1.0) * roll[1:], year_return, rtol=1e-9)
 
 
+@pytest.mark.parametrize("horizon", [0.25, 1.0, 2.0, 5.0])
+@pytest.mark.parametrize(
+    "spot_percent",
+    [
+        pytest.param(
+            [4.30, 4.32, 4.34, 4.36, 4.40, 4.44, 4.52, 4.60, 4.70, 5.00, 5.02], id="gentle"
+        ),
+        pytest.param(
+            [0.04, 0.06, 0.09, 0.11, 0.16, 0.30, 0.75, 1.17, 1.47, 2.07, 2.12], id="steep"
+        ),
+        pytest.param(
+            [2.00, 2.01, 2.02, 2.03, 2.05, 2.06, 2.08, 2.10, 2.12, 2.60, 2.61], id="late-rise"
+        ),
+    ],
+)
+def test_roll_down_is_never_negative_on_a_rising_curve(
+    sample_treasury_curve, spot_percent, horizon
+):
+    """Every yield is above the ones before it, so ageing can only lower the yield.
+
+    The gap from 20 to 30 years is where a curve drawn between the Treasury tenors
+    can swing above the 30-year yield.
+    """
+    tenors, _ = sample_treasury_curve
+    spot = np.array(spot_percent) / 100
+
+    _, roll, _ = carry_rolldown(spot, spot, horizon=horizon, tenors=tenors)
+
+    assert roll[0] == 0.0
+    assert np.all(roll[1:] > 0), f"roll-down in bp: {np.round(roll * 1e4, 2)}"
+
+
+def test_roll_down_does_not_depend_on_the_order_of_the_tenors(sample_treasury_curve):
+    """A curve listed from long to short gives the same numbers, listed the same way."""
+    tenors, spot = sample_treasury_curve
+    _, roll, _ = carry_rolldown(spot, spot, horizon=1.0, tenors=tenors)
+
+    _, reversed_roll, _ = carry_rolldown(spot[::-1], spot[::-1], horizon=1.0, tenors=tenors[::-1])
+
+    np.testing.assert_allclose(reversed_roll[::-1], roll, rtol=1e-12, atol=1e-15)
+
+
+def test_carry_survives_a_missing_yield(simple_curve):
+    """A gap in the spot curve leaves the roll-down unknown, but not the other carries."""
+    tenors, spot = simple_curve
+    spot = spot.copy()
+    spot[2] = np.nan
+
+    carry, roll, _ = carry_rolldown(spot, np.full(len(spot), 0.05), horizon=1.0, tenors=tenors)
+
+    assert np.flatnonzero(np.isnan(carry)).tolist() == [2]
+    assert np.all(np.isnan(roll))
+
+
 def test_carry_rolldown_mismatched_lengths():
     """Test carry/roll-down with mismatched arrays."""
     spot = np.array([0.04, 0.042, 0.043])
