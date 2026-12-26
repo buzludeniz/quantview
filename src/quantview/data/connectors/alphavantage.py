@@ -40,8 +40,9 @@ def _hide_key_in_record(record: logging.LogRecord) -> bool:
     return True
 
 
-# At DEBUG, urllib3 logs the URL of every request
-logging.getLogger("urllib3.connectionpool").addFilter(_hide_key_in_record)
+# urllib3 logs the URL of every request at DEBUG, and as a warning if the answer has a bad header
+for _name in ("urllib3.connectionpool", "urllib3.connection"):
+    logging.getLogger(_name).addFilter(_hide_key_in_record)
 
 
 class AlphaVantageConnector(BaseConnector):

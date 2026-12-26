@@ -955,8 +955,10 @@ class TestAlphaVantageKey:
         class Handler(BaseHTTPRequestHandler):
             def do_GET(self):
                 test.asked.append(self.path)
-                status, answer = test.answer
+                status, answer, *header_lines = test.answer
                 self.send_response(status)
+                self.flush_headers()
+                self.wfile.writelines(header_lines)
                 self.end_headers()
                 self.wfile.write(json.dumps(answer).encode())
 
@@ -985,9 +987,10 @@ class TestAlphaVantageKey:
                 ),
                 "and our limit is 25.",
             ),
+            ((500, {}, b"a header without a colon\r\n"), "Failed to parse headers"),
             (None, "Connection refused"),
         ],
-        ids=["500", "403", "limit", "no connection"],
+        ids=["500", "403", "limit", "malformed header", "no connection"],
     )
     def test_a_failed_request_keeps_the_key_out_of_the_log(
         self, server, no_retry_sleep, caplog, answer, reason
