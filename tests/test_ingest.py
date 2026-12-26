@@ -558,6 +558,24 @@ class TestRunDailyIngest:
                 ).fetchall()
                 assert actions == expected, table
 
+    def test_a_later_source_that_stops_the_run_costs_no_corporate_action(
+        self, price_conn, monkeypatch
+    ):
+        """They need only the prices, so they must not wait for a run in which every source works."""
+
+        def stop(*args):
+            raise RuntimeError("the rates cannot be stored")
+
+        monkeypatch.setattr("quantview.data.ingest.fetch_and_store_fred_rates", stop)
+
+        with pytest.raises(RuntimeError, match="the rates cannot be stored"):
+            run_daily_ingest(price_conn, date="2024-03-05")
+
+        logged = price_conn.execute(
+            "SELECT symbol, action, ratio FROM core.corporate_actions_log ORDER BY symbol"
+        ).fetchall()
+        assert logged == [("AAPL", "split", 4.0), ("MSFT", "split", 4.0)]
+
     def test_logs_every_symbol_date_and_action(self, price_conn):
         """The look for an action that is already logged needs its symbol, its date and its kind."""
         for _ in range(2):

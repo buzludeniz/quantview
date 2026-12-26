@@ -215,6 +215,7 @@ class CboeConnector(BaseConnector):
         logger.info("Fetching CBOE options chains for %d symbols", len(symbols))
 
         all_data = []
+        self._failures = 0
 
         for symbol in symbols:
             try:

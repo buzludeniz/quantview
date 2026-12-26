@@ -3,6 +3,7 @@
 import contextlib
 import logging
 import os
+import re
 import time
 from types import TracebackType
 from typing import Literal
@@ -26,6 +27,22 @@ FUNDAMENTAL_METRICS = [
     "CASH_FLOW",  # Annual/quarterly cash flow
     "EARNINGS",  # Earnings history
 ]
+
+
+def _hide_key(text: str) -> str:
+    """Blank out the key in the URLs of a text."""
+    return re.sub(r"apikey=[^&\s]+", "apikey=***", text)
+
+
+def _hide_key_in_record(record: logging.LogRecord) -> bool:
+    """Blank out the key in a log record, and let the record pass."""
+    record.msg, record.args = _hide_key(record.getMessage()), None
+    return True
+
+
+# urllib3 logs the URL of every request at DEBUG, and as a warning if the answer has a bad header
+for _name in ("urllib3.connectionpool", "urllib3.connection"):
+    logging.getLogger(_name).addFilter(_hide_key_in_record)
 
 
 class AlphaVantageConnector(BaseConnector):
@@ -92,26 +109,35 @@ class AlphaVantageConnector(BaseConnector):
         self._last_request_time = time.time()
 
     def _make_request(self, params: dict) -> dict:
-        """Make a rate-limited request to Alpha Vantage API."""
+        """Make a rate-limited request to Alpha Vantage API. No error it raises names the key."""
         self._rate_limit()
 
         params = params.copy()
         params["apikey"] = self.api_key
 
-        response = self._session.get(ALPHA_VANTAGE_BASE_URL, params=params, timeout=self.timeout)
-        self._check_status(response)
-        data = response.json()
+        try:
+            response = self._session.get(
+                ALPHA_VANTAGE_BASE_URL, params=params, timeout=self.timeout
+            )
+            self._check_status(response)
+            data = response.json()
+        except requests.RequestException as e:
+            # Its message has the URL. "from None" keeps the original out of a traceback too.
+            raise requests.RequestException(_hide_key(str(e))) from None
 
         # Check for API errors, most specific first. A free-tier call to a
         # premium endpoint comes back carrying both "Information" and
         # "Error Message"; checking Information first reported the subscription
-        # notice and hid the reason the call actually failed.
-        if "Error Message" in data:
-            raise SourceRefusedError(f"Alpha Vantage API error: {data['Error Message']}")
-        if "Note" in data:
-            raise SourceRefusedError(f"Alpha Vantage rate limit: {data['Note']}")
-        if "Information" in data:
-            raise SourceRefusedError(f"Alpha Vantage info: {data['Information']}")
+        # notice and hid the reason the call actually failed. The answer about
+        # the daily limit names the key.
+        for field, kind in (
+            ("Error Message", "API error"),
+            ("Note", "rate limit"),
+            ("Information", "info"),
+        ):
+            if field in data:
+                message = str(data[field]).replace(str(self.api_key), "***")
+                raise SourceRefusedError(f"Alpha Vantage {kind}: {message}")
 
         result: dict = data
         return result
@@ -329,6 +355,7 @@ class AlphaVantageConnector(BaseConnector):
         )
 
         all_data = []
+        self._failures = 0
 
         for symbol in symbols:
             try:
@@ -379,6 +406,7 @@ class AlphaVantageConnector(BaseConnector):
         logger.info("Fetching Alpha Vantage fundamentals for %d symbols", len(symbols))
 
         all_data = []
+        self._failures = 0
 
         for symbol in symbols:
             try:

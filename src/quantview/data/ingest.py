@@ -654,6 +654,12 @@ def run_daily_ingest(
             conn, equity_symbols, history_start, target_date
         )
 
+        # Process corporate actions. They need only the Yahoo rows, so do it before another
+        # source can stop the run. Otherwise they would wait for the next complete run.
+        stats["corporate_actions"] = process_corporate_actions(
+            conn, equity_symbols, history_start, target_date
+        )
+
         # Fetch FRED rates
         stats["fred_rows"] = fetch_and_store_fred_rates(
             conn, fred_series_ids, target_date, target_date
@@ -676,11 +682,6 @@ def run_daily_ingest(
             )  # Limit for API
         else:
             logger.warning("No Alpha Vantage API key, skipping its equities and fundamentals")
-
-        # Process corporate actions
-        stats["corporate_actions"] = process_corporate_actions(
-            conn, equity_symbols, history_start, target_date
-        )
 
         # Refresh materialized views
         refresh_materialized_views(conn)
