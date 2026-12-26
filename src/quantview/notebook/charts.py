@@ -868,7 +868,10 @@ def yield_curve_carry_roll(
     height: int = 500,
 ) -> go.Figure:
     """
-    Create carry and roll-down heatmap/bar chart.
+    Create carry and roll-down bar chart.
+
+    The bars are differences between two yields: forward minus spot for the carry,
+    and the fall in yield as the bond ages by the horizon for the roll-down.
 
     Args:
         tenors: Tenor points in years.
@@ -921,7 +924,7 @@ def yield_curve_carry_roll(
     fig.update_layout(
         title=f"{title} (Horizon: {horizon}Y)",
         xaxis_title="Tenor (Years)",
-        yaxis_title="Annualized Return (%)",
+        yaxis_title="Yield Difference (Percentage Points)",
         barmode="relative",
         height=height,
         hovermode="x unified",
@@ -1378,7 +1381,7 @@ def term_structure_chart(
     if VolSurface is None:
         raise ImportError("black_scholes package required for term_structure_chart")
 
-    from scipy.stats import norm
+    from quantview.analytics.surface import delta_strikes
 
     if not surfaces:
         raise ValueError("No surfaces provided")
@@ -1399,6 +1402,8 @@ def term_structure_chart(
         try:
             fit = surface.fit()
             T = expiry
+            # First, because it can fail: the lists below must stay equally long.
+            k_put, k_call = delta_strikes(fit.curve, delta, T)
 
             # ATM vol
             atm_iv = fit.curve.implied_volatility(0.0, T)
@@ -1412,16 +1417,6 @@ def term_structure_chart(
             call_wing.append(jw["call_wing_slope"])
 
             # 25-delta skew and curvature
-            d1_call = norm.ppf(delta)
-            d1_put = norm.ppf(1 - delta)
-
-            sigma_atm = atm_iv
-            sqrt_T = np.sqrt(T)
-
-            # d1 gives ln(F/K); the smile is quoted in k = ln(K/F), its negative.
-            k_call = 0.5 * sigma_atm**2 * T - d1_call * sigma_atm * sqrt_T
-            k_put = 0.5 * sigma_atm**2 * T - d1_put * sigma_atm * sqrt_T
-
             iv_call_25d = fit.curve.implied_volatility(k_call, T)
             iv_put_25d = fit.curve.implied_volatility(k_put, T)
 

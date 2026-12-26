@@ -371,20 +371,18 @@ def carry_rolldown(
 
     tenors = np.asarray(tenors, dtype=float)
 
-    # Interpolate spot curve at shifted tenors
-    from scipy.interpolate import interp1d
-
-    # Extend interpolation to handle extrapolation
-    interp = interp1d(
-        tenors,
-        spot_curve,
-        kind="cubic",
-        fill_value="extrapolate",
-        bounds_error=False,
-    )
+    # Interpolate spot curve at shifted tenors. PCHIP keeps a rising curve rising
+    # between its points. A cubic spline can swing above the next yield there and
+    # turn the roll-down negative.
+    from scipy.interpolate import PchipInterpolator
 
     shifted_tenors = np.maximum(tenors - horizon, tenors.min())
-    spot_shifted = interp(shifted_tenors)
+    if np.all(np.isfinite(spot_curve)):
+        order = np.argsort(tenors)
+        spot_shifted = PchipInterpolator(tenors[order], spot_curve[order])(shifted_tenors)
+    else:
+        # PCHIP refuses a curve with a gap; its roll-down is unknown.
+        spot_shifted = np.full_like(spot_curve, np.nan)
 
     # Roll-down = spot(tenor) - spot(tenor - horizon)
     # Positive roll-down means rates fall (profit for long position)

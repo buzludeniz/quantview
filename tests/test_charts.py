@@ -14,6 +14,7 @@ import pandas as pd
 import plotly.graph_objects as go
 import pytest
 
+from quantview.analytics.curves import carry_rolldown
 from quantview.notebook import charts as ch
 
 TENORS = np.array([0.25, 0.5, 1.0, 2.0, 3.0, 5.0, 7.0, 10.0, 20.0, 30.0])
@@ -265,6 +266,26 @@ class TestSharedConventions:
         fig = ch.yield_curve_chart(curve)
 
         assert fig.data
+
+    def test_carry_roll_draws_the_numbers_of_carry_rolldown(self):
+        """Spot and forward differ and the horizon is not the default, so a chart
+        that swaps its inputs or drops the horizon cannot pass."""
+        carry, roll_down, total = carry_rolldown(SPOT, FORWARD, horizon=2.0, tenors=TENORS)
+
+        fig = ch.yield_curve_carry_roll(TENORS, SPOT, FORWARD, horizon=2.0)
+
+        drawn = {trace.name: trace for trace in fig.data}
+        expected = {"Carry": carry, "Roll-Down": roll_down, "Total Carry+Roll": total}
+        assert drawn.keys() == expected.keys()
+        for name, rates in expected.items():
+            np.testing.assert_array_equal(drawn[name].x, TENORS)
+            np.testing.assert_allclose(drawn[name].y, rates * 100, rtol=1e-12, err_msg=name)
+
+    def test_carry_roll_axis_says_what_the_bars_are(self):
+        """The bars are gaps between two yields, neither annualised nor a return."""
+        fig = ch.yield_curve_carry_roll(TENORS, SPOT, FORWARD, horizon=2.0)
+
+        assert fig.layout.yaxis.title.text == "Yield Difference (Percentage Points)"
 
     def test_carry_roll_accepts_a_single_horizon(self):
         fig = ch.yield_curve_carry_roll(

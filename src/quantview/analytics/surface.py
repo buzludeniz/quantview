@@ -394,6 +394,47 @@ def compute_svi_parameters_per_expiry(
     return pd.DataFrame(rows)
 
 
+def delta_strikes(curve: SVICurve, delta: float, maturity: float) -> tuple[float, float]:
+    """
+    Find the strikes of the put and the call with a given delta on a fitted smile.
+
+    The call delta is N(d1) and the put delta N(d1) - 1. With w the total variance
+    at the strike, that strike is ln(K/F) = w/2 - d1 * sqrt(w). The vol depends on
+    the strike in turn, so the step is repeated with the vol read at the last strike
+    until it settles.
+
+    Args:
+        curve: Fitted SVI slice.
+        delta: Size of the delta (e.g., 0.25 for the -0.25 put and the +0.25 call).
+        maturity: Time to expiry in years.
+
+    Returns:
+        Log-moneyness ln(K/F) of the put and of the call.
+
+    Raises:
+        ValueError: If the strike does not settle.
+    """
+    from scipy.stats import norm
+
+    strikes = []
+    for d1 in (norm.ppf(1 - delta), norm.ppf(delta)):
+        k = 0.0
+        for _ in range(1000):
+            root_w = curve.implied_volatility(k, maturity) * np.sqrt(maturity)
+            move = 0.5 * root_w**2 - d1 * root_w - k
+            if abs(move) < 1e-12:
+                break
+            # Half the way each time: where the vol falls fast, the full step can
+            # jump between two strikes for ever.
+            k += 0.5 * move
+        else:
+            raise ValueError(f"No {delta}-delta strike found at expiry {maturity}")
+        strikes.append(float(k))
+
+    k_put, k_call = strikes
+    return k_put, k_call
+
+
 def compute_term_structure(
     surfaces: dict[float, VolSurface],
     delta: float = 0.25,
@@ -420,25 +461,8 @@ def compute_term_structure(
             # ATM vol
             atm_iv = fit.curve.implied_volatility(0.0, T)
 
-            # 25-delta skew: find strikes for 25-delta call and put
-            # For call: delta = N(d1) = 0.25 => d1 = N^-1(0.25) ≈ -0.674
-            # For put: delta = N(d1) - 1 = -0.25 => d1 = N^-1(0.75) ≈ 0.674
-            from scipy.stats import norm
-
-            d1_call = norm.ppf(delta)
-            d1_put = norm.ppf(1 - delta)
-
-            # d1 = (ln(F/K) + 0.5*σ²T) / (σ√T)
-            # Solve for K: ln(F/K) = d1*σ√T - 0.5*σ²T, and the smile is quoted in
-            # k = ln(K/F), which is the negative of that.
-            # This is implicit since σ depends on K. Use ATM vol as approximation.
-            sigma_atm = atm_iv
-            sqrt_T = np.sqrt(T)
-
-            k_call = 0.5 * sigma_atm**2 * T - d1_call * sigma_atm * sqrt_T
-            k_put = 0.5 * sigma_atm**2 * T - d1_put * sigma_atm * sqrt_T
-
-            # Get IV at these log-moneyness
+            # IV at the 25-delta strikes
+            k_put, k_call = delta_strikes(fit.curve, delta, T)
             iv_call_25d = fit.curve.implied_volatility(k_call, T)
             iv_put_25d = fit.curve.implied_volatility(k_put, T)
 
@@ -477,4 +501,5 @@ if __name__ == "__main__":
     print("  - build_chain_dataframe()")
     print("  - compute_chain_greeks()")
     print("  - compute_svi_parameters_per_expiry()")
+    print("  - delta_strikes()")
     print("  - compute_term_structure()")

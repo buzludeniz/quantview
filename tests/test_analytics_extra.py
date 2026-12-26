@@ -2109,8 +2109,29 @@ class _RecordingCurve:
         return self.curve.jump_wings_parameters(maturity)
 
 
+def _slice_surface(curve):
+    """A surface whose fit is exactly the given SVI slice."""
+    return types.SimpleNamespace(fit=lambda: types.SimpleNamespace(curve=curve))
+
+
+def _n_d1(svi, k):
+    """N(d1) at log-moneyness k, with the vol the smile has at k."""
+    root_w = math.sqrt(svi.total_variance(k))
+    return norm.cdf(-k / root_w + root_w / 2)
+
+
 @needs_bs
-@pytest.mark.parametrize("expiry", [0.25, 1.0])
+@pytest.mark.parametrize(
+    ("svi_parameters", "expiry"),
+    [
+        pytest.param((0.04, 0.10, -0.30, 0.0, 0.15), 0.25, id="mild-3-months"),
+        pytest.param((0.04, 0.10, -0.30, 0.0, 0.15), 1.0, id="mild-1-year"),
+        pytest.param((0.0002, 0.018, -0.60, 0.005, 0.022), 1 / 52, id="index-1-week"),
+        pytest.param((0.0006, 0.045, -0.65, 0.010, 0.040), 1 / 12, id="index-1-month"),
+        pytest.param((0.0080, 0.110, -0.35, 0.020, 0.120), 0.25, id="stock-3-months"),
+        pytest.param((0.0100, 0.140, 0.45, -0.030, 0.100), 0.25, id="commodity-3-months"),
+    ],
+)
 @pytest.mark.parametrize(
     "skew_of",
     [
@@ -2118,35 +2139,68 @@ class _RecordingCurve:
             lambda surfaces: sf.compute_term_structure(surfaces)["25d Skew"].iloc[0], id="table"
         ),
         pytest.param(
-            lambda surfaces: ch.term_structure_chart(surfaces, show_atm=False).data[0].y[0],
+            lambda surfaces: ch.term_structure_chart(surfaces, show_atm=False).data[0].y[0] / 100,
             id="chart",
         ),
     ],
 )
-def test_term_structure_strikes_price_back_to_25_delta(skew_of, expiry):
+def test_term_structure_strikes_price_back_to_25_delta(skew_of, svi_parameters, expiry):
     """The strikes behind the skew are the 25-delta put and call of the smile.
 
     Each strike is priced back with the vol the smile has there: with w the total
     variance and k = ln(K/F), d1 = -k / sqrt(w) + sqrt(w) / 2, the call delta is
     N(d1) and the put delta N(d1) - 1. The put is the strike below the forward.
     """
-    svi = SVICurve(0.04, 0.10, -0.30, 0.0, 0.15)
+    svi = SVICurve(*svi_parameters)
     curve = _RecordingCurve(svi)
-    surface = types.SimpleNamespace(fit=lambda: types.SimpleNamespace(curve=curve))
 
-    skew = skew_of({expiry: surface})
+    skew = skew_of({expiry: _slice_surface(curve)})
 
-    k_put, k_atm, k_call = sorted(curve.asked)
-    assert k_atm == 0.0
+    # The search for a strike may look at others on the way; the last one counts.
+    k_put = [k for k in curve.asked if k < 0][-1]
+    k_call = [k for k in curve.asked if k > 0][-1]
+    assert _n_d1(svi, k_call) == pytest.approx(0.25, abs=0.002)
+    assert _n_d1(svi, k_put) - 1.0 == pytest.approx(-0.25, abs=0.002)
 
-    def n_d1(k):
-        root_w = math.sqrt(svi.total_variance(k))
-        return norm.cdf(-k / root_w + root_w / 2)
-
-    assert n_d1(k_call) == pytest.approx(0.25, abs=0.02)
-    assert n_d1(k_put) - 1.0 == pytest.approx(-0.25, abs=0.02)
+    vol_put, vol_atm, vol_call = (svi.implied_volatility(k, expiry) for k in (k_put, 0.0, k_call))
+    assert skew == pytest.approx((vol_put - vol_call) / (2 * vol_atm), rel=1e-9)
     # rho < 0 lifts the put wing, and skew is put vol minus call vol.
-    assert skew > 0
+    assert np.sign(skew) == -np.sign(svi.rho)
+
+
+@needs_bs
+def test_delta_strikes_settle_where_the_plain_repeat_swings():
+    """An arbitrage-free slice whose vol falls fast right at the 25-delta call.
+
+    Putting each strike straight back into the formula jumps between two strikes
+    here for ever.
+    """
+    svi = SVICurve(0.0523, 0.654, -0.724, 0.412, 0.0346)
+    assert svi.butterfly_arbitrage_free()
+
+    k_put, k_call = sf.delta_strikes(svi, 0.25, 0.67)
+
+    assert _n_d1(svi, k_put) == pytest.approx(0.75, abs=1e-9)
+    assert _n_d1(svi, k_call) == pytest.approx(0.25, abs=1e-9)
+
+
+@needs_bs
+def test_term_structure_leaves_out_a_slice_without_a_25_delta_strike(flat_surfaces):
+    """The vol drops from 40% to 10% at k = 0.2, so no strike there is a 25-delta call."""
+    broken = types.SimpleNamespace(
+        implied_volatility=lambda k, maturity: 0.40 if k < 0.2 else 0.10,
+        jump_wings_parameters=SVICurve(0.04, 0.10, -0.30, 0.0, 0.15).jump_wings_parameters,
+    )
+    surfaces = {**flat_surfaces, 0.75: _slice_surface(broken)}
+
+    assert sf.compute_term_structure(surfaces)["Expiry"].tolist() == sorted(flat_surfaces)
+
+    fig = ch.term_structure_chart(surfaces)
+    assert len(fig.data) == 3
+    for trace in fig.data:
+        # One value per expiry, or every later expiry shows its neighbour's number.
+        assert len(trace.y) == len(trace.x) == len(surfaces)
+        assert [x for x, y in zip(trace.x, trace.y, strict=True) if np.isnan(y)] == [0.75]
 
 
 @needs_bs
