@@ -92,6 +92,13 @@ class TestCarryRolldownHeatmap:
         assert fig.layout.xaxis.title.text == "Tenor (Years)"
         assert fig.layout.yaxis.title.text == "Horizon (Years)"
 
+    def test_unit_is_percentage_points(self):
+        """Each cell is a gap between two yields, as in the bar chart."""
+        fig = ch.carry_rolldown_heatmap(TENORS, SPOT, FORWARD, HORIZONS)
+
+        assert all("%{z:.2f} pp<" in trace.hovertemplate for trace in fig.data)
+        assert fig.data[-1].colorbar.title.text == "Total (pp)"
+
     def test_height_and_colorscale_are_honoured(self):
         fig = ch.carry_rolldown_heatmap(
             TENORS, SPOT, FORWARD, HORIZONS, height=812, colorscale="Viridis"
@@ -286,6 +293,7 @@ class TestSharedConventions:
         fig = ch.yield_curve_carry_roll(TENORS, SPOT, FORWARD, horizon=2.0)
 
         assert fig.layout.yaxis.title.text == "Yield Difference (Percentage Points)"
+        assert all("%{y:.2f} pp<" in trace.hovertemplate for trace in fig.data)
 
     def test_carry_roll_accepts_a_single_horizon(self):
         fig = ch.yield_curve_carry_roll(

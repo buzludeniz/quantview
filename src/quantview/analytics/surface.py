@@ -409,27 +409,26 @@ def delta_strikes(curve: SVICurve, delta: float, maturity: float) -> tuple[float
         maturity: Time to expiry in years.
 
     Returns:
-        Log-moneyness ln(K/F) of the put and of the call.
-
-    Raises:
-        ValueError: If the strike does not settle.
+        Log-moneyness ln(K/F) of the put and of the call. NaN where the search does
+        not settle, as on a smile whose vol rises so fast far out that no strike there
+        has a small delta.
     """
     from scipy.stats import norm
 
     strikes = []
-    for d1 in (norm.ppf(1 - delta), norm.ppf(delta)):
+    for d1 in (float(norm.ppf(1 - delta)), float(norm.ppf(delta))):
         k = 0.0
         for _ in range(1000):
-            root_w = curve.implied_volatility(k, maturity) * np.sqrt(maturity)
-            move = 0.5 * root_w**2 - d1 * root_w - k
+            root_w = float(curve.implied_volatility(k, maturity) * np.sqrt(maturity))
+            move = 0.5 * root_w * root_w - d1 * root_w - k
             if abs(move) < 1e-12:
                 break
             # Half the way each time: where the vol falls fast, the full step can
             # jump between two strikes for ever.
             k += 0.5 * move
         else:
-            raise ValueError(f"No {delta}-delta strike found at expiry {maturity}")
-        strikes.append(float(k))
+            k = float("nan")
+        strikes.append(k)
 
     k_put, k_call = strikes
     return k_put, k_call
@@ -447,7 +446,9 @@ def compute_term_structure(
         delta: Delta for skew calculation (e.g., 0.25 for 25-delta).
 
     Returns:
-        DataFrame with columns: Expiry, ATM Vol, 25d Skew, Curvature.
+        DataFrame with columns: Expiry, ATM Vol, 25d Skew, Curvature, ATM Variance,
+        ATM Skew (JW), Put Wing, Call Wing. Skew and curvature are NaN for an expiry
+        whose strikes at this delta are not found.
     """
     if VolSurface is None:
         raise ImportError("black_scholes package required")

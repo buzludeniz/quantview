@@ -36,6 +36,7 @@ import importlib.util
 import math
 import sys
 import types
+import warnings
 
 import numpy as np
 import pandas as pd
@@ -2120,7 +2121,18 @@ def _n_d1(svi, k):
     return norm.cdf(-k / root_w + root_w / 2)
 
 
+def _table_skew_and_curvature(surfaces, delta):
+    row = sf.compute_term_structure(surfaces, delta=delta).iloc[0]
+    return row[f"{delta * 100:.0f}d Skew"], row["Curvature"]
+
+
+def _chart_skew_and_curvature(surfaces, delta):
+    fig = ch.term_structure_chart(surfaces, show_atm=False, delta=delta)
+    return tuple(trace.y[0] / 100 for trace in fig.data)
+
+
 @needs_bs
+@pytest.mark.parametrize("delta", [0.25, 0.10])
 @pytest.mark.parametrize(
     ("svi_parameters", "expiry"),
     [
@@ -2133,19 +2145,16 @@ def _n_d1(svi, k):
     ],
 )
 @pytest.mark.parametrize(
-    "skew_of",
+    "skew_and_curvature_of",
     [
-        pytest.param(
-            lambda surfaces: sf.compute_term_structure(surfaces)["25d Skew"].iloc[0], id="table"
-        ),
-        pytest.param(
-            lambda surfaces: ch.term_structure_chart(surfaces, show_atm=False).data[0].y[0] / 100,
-            id="chart",
-        ),
+        pytest.param(_table_skew_and_curvature, id="table"),
+        pytest.param(_chart_skew_and_curvature, id="chart"),
     ],
 )
-def test_term_structure_strikes_price_back_to_25_delta(skew_of, svi_parameters, expiry):
-    """The strikes behind the skew are the 25-delta put and call of the smile.
+def test_term_structure_strikes_price_back_to_their_delta(
+    skew_and_curvature_of, svi_parameters, expiry, delta
+):
+    """The strikes behind skew and curvature are the put and call of the asked delta.
 
     Each strike is priced back with the vol the smile has there: with w the total
     variance and k = ln(K/F), d1 = -k / sqrt(w) + sqrt(w) / 2, the call delta is
@@ -2154,16 +2163,17 @@ def test_term_structure_strikes_price_back_to_25_delta(skew_of, svi_parameters, 
     svi = SVICurve(*svi_parameters)
     curve = _RecordingCurve(svi)
 
-    skew = skew_of({expiry: _slice_surface(curve)})
+    skew, curvature = skew_and_curvature_of({expiry: _slice_surface(curve)}, delta)
 
     # The search for a strike may look at others on the way; the last one counts.
     k_put = [k for k in curve.asked if k < 0][-1]
     k_call = [k for k in curve.asked if k > 0][-1]
-    assert _n_d1(svi, k_call) == pytest.approx(0.25, abs=0.002)
-    assert _n_d1(svi, k_put) - 1.0 == pytest.approx(-0.25, abs=0.002)
+    assert _n_d1(svi, k_call) == pytest.approx(delta, abs=0.002)
+    assert _n_d1(svi, k_put) - 1.0 == pytest.approx(-delta, abs=0.002)
 
     vol_put, vol_atm, vol_call = (svi.implied_volatility(k, expiry) for k in (k_put, 0.0, k_call))
     assert skew == pytest.approx((vol_put - vol_call) / (2 * vol_atm), rel=1e-9)
+    assert curvature == pytest.approx((vol_put + vol_call) / 2 - vol_atm, rel=1e-9)
     # rho < 0 lifts the put wing, and skew is put vol minus call vol.
     assert np.sign(skew) == -np.sign(svi.rho)
 
@@ -2185,22 +2195,52 @@ def test_delta_strikes_settle_where_the_plain_repeat_swings():
 
 
 @needs_bs
-def test_term_structure_leaves_out_a_slice_without_a_25_delta_strike(flat_surfaces):
-    """The vol drops from 40% to 10% at k = 0.2, so no strike there is a 25-delta call."""
-    broken = types.SimpleNamespace(
-        implied_volatility=lambda k, maturity: 0.40 if k < 0.2 else 0.10,
-        jump_wings_parameters=SVICurve(0.04, 0.10, -0.30, 0.0, 0.15).jump_wings_parameters,
-    )
-    surfaces = {**flat_surfaces, 0.75: _slice_surface(broken)}
+@pytest.mark.parametrize(
+    "svi_parameters",
+    [
+        pytest.param((-0.2854, 5.0, 0.96, 1.9706, 0.5123), id="search-overflows"),
+        pytest.param((-3.4529, 1.5297, 0.4659, 1.4827, 3.0), id="search-keeps-growing"),
+    ],
+)
+def test_an_expiry_without_a_10_delta_call_keeps_its_other_numbers(flat_surfaces, svi_parameters):
+    """The vol of these smiles rises so fast above the forward that no call has a delta
+    under 0.13. Skew and curvature are unknown there, but the ATM vol is not."""
+    svi = SVICurve(*svi_parameters)
+    assert min(_n_d1(svi, k) for k in np.linspace(0.0, 30.0, 3001)) > 0.13
 
-    assert sf.compute_term_structure(surfaces)["Expiry"].tolist() == sorted(flat_surfaces)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        k_put, k_call = sf.delta_strikes(svi, 0.10, 3.0)
+    assert _n_d1(svi, k_put) - 1.0 == pytest.approx(-0.10, abs=1e-9)
+    assert math.isnan(k_call)
 
-    fig = ch.term_structure_chart(surfaces)
-    assert len(fig.data) == 3
-    for trace in fig.data:
-        # One value per expiry, or every later expiry shows its neighbour's number.
+    # Between two good expiries, so a list that is too short or too long would show.
+    surfaces = {0.25: flat_surfaces[0.25], 3.0: _slice_surface(svi), 5.0: flat_surfaces[1.0]}
+    atm_vol = svi.implied_volatility(0.0, 3.0)
+
+    table = sf.compute_term_structure(surfaces, delta=0.10).set_index("Expiry")
+    assert table.index.tolist() == [0.25, 3.0, 5.0]
+    unknown = table.columns[table.loc[3.0].isna()].tolist()
+    assert unknown == ["10d Skew", "Curvature"]
+    assert not table.drop(index=3.0).isna().any(axis=None)
+    assert table.loc[3.0, "ATM Vol"] == pytest.approx(atm_vol, rel=1e-12)
+
+    atm, skew, curvature = ch.term_structure_chart(surfaces, delta=0.10).data
+    assert atm.y[1] == pytest.approx(atm_vol * 100, rel=1e-12)
+    for trace, gaps in ((atm, []), (skew, [3.0]), (curvature, [3.0])):
         assert len(trace.y) == len(trace.x) == len(surfaces)
-        assert [x for x, y in zip(trace.x, trace.y, strict=True) if np.isnan(y)] == [0.75]
+        assert [x for x, y in zip(trace.x, trace.y, strict=True) if np.isnan(y)] == gaps
+
+
+@needs_bs
+def test_term_structure_chart_names_the_time_axis_under_the_last_panel(flat_surfaces):
+    """Under the first panel the name would lie on the heading of the second."""
+    three = ch.term_structure_chart(flat_surfaces).layout
+    titles = [axis.title.text for axis in (three.xaxis, three.xaxis2, three.xaxis3)]
+    assert titles == [None, None, "Time to Expiry (Years)"]
+
+    one = ch.term_structure_chart(flat_surfaces, show_skew=False, show_curvature=False).layout
+    assert one.xaxis.title.text == "Time to Expiry (Years)"
 
 
 @needs_bs
