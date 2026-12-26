@@ -2335,6 +2335,11 @@ def test_compute_term_structure_skips_unfittable_surface(flat_surfaces):
     df = sf.compute_term_structure({0.75: tiny, 0.25: flat_surfaces[0.25]})
     assert df["Expiry"].tolist() == [0.25]
 
+    # The chart keeps the place of the expiry, so the later ones do not move up.
+    for trace in ch.term_structure_chart({**flat_surfaces, 0.75: tiny}).data:
+        assert trace.x.tolist() == [0.25, 0.75, 1.0]
+        assert np.isnan(trace.y).tolist() == [False, True, False]
+
 
 @needs_bs
 def test_compute_term_structure_empty_input():
